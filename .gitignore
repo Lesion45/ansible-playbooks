@@ -9,3 +9,9 @@ backend/bin/
 *.test
 *.log
 reports/
+
+# Local Ansible inventory and Vault secrets
+playbooks/inventory.ini
+playbooks/vault.yml
+.vault-pass
+.vault-password*

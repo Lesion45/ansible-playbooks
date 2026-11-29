@@ -2,6 +2,7 @@
 
 - **Практика 1:** `nginx.yml` — установка Nginx через Ansible/Semaphore.
 - **Практика 2:** приложение заметок, multi-stage образы, Compose и TLS.
+- **Практика 3, раздел 2.1:** [подготовка GitLab CE + Runner](playbooks/README.md), playbook `playbooks/gitlab-vm.yml`.
 
 Код практики 2 подготовлен для GitHub. Автоматический деплой не настроен.
 Разбор требований и исправлений примеров: [docs/practice-2.md](docs/practice-2.md).

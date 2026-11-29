@@ -1,0 +1,155 @@
+---
+- name: Inspect local runner configuration
+  ansible.builtin.stat:
+    path: /etc/gitlab-runner/config.toml
+  register: gitlab_runner_config_stat
+
+- name: Read existing runner configuration
+  ansible.builtin.slurp:
+    src: /etc/gitlab-runner/config.toml
+  register: gitlab_runner_existing_config
+  when: gitlab_runner_config_stat.stat.exists
+  no_log: true
+
+- name: Detect the named runner to avoid repeated registration
+  ansible.builtin.set_fact:
+    gitlab_runner_already_registered: >-
+      {{ (gitlab_runner_existing_config.content | default('') | b64decode
+          | regex_search('(?m)^\s*name\s*=\s*"' ~ gitlab_runner_name ~ '"\s*$')) is not none }}
+  no_log: true
+
+- name: Register a runner that is not configured locally
+  when: not gitlab_runner_already_registered
+  block:
+    - name: Inspect a pending API registration token
+      ansible.builtin.stat:
+        path: /etc/gitlab-runner/.ansible-pending-runner.json
+      register: gitlab_runner_pending_stat
+
+    - name: Recover the pending token after an interrupted registration
+      ansible.builtin.slurp:
+        src: /etc/gitlab-runner/.ansible-pending-runner.json
+      register: gitlab_runner_pending_file
+      when: gitlab_runner_pending_stat.stat.exists
+      no_log: true
+
+    - name: Select a supplied or pending authentication token
+      ansible.builtin.set_fact:
+        gitlab_runner_pending: "{{ (gitlab_runner_pending_file.content | b64decode | from_json) if gitlab_runner_pending_stat.stat.exists else {} }}"
+        gitlab_runner_effective_token: "{{ gitlab_runner_auth_token }}"
+      no_log: true
+
+    - name: Validate the pending registration identity
+      ansible.builtin.assert:
+        that:
+          - gitlab_runner_pending.url == gitlab_external_url
+          - gitlab_runner_pending.name == gitlab_runner_name
+        fail_msg: A pending runner belongs to another URL or name; inspect it on the VM before retrying.
+      when: gitlab_runner_pending_stat.stat.exists
+      no_log: true
+
+    - name: Reuse the pending token instead of creating another server-side runner
+      ansible.builtin.set_fact:
+        gitlab_runner_effective_token: "{{ gitlab_runner_pending.token }}"
+      when:
+        - gitlab_runner_effective_token | length == 0
+        - gitlab_runner_pending_stat.stat.exists
+      no_log: true
+
+    - name: Check API prerequisites when no authentication token was supplied
+      ansible.builtin.assert:
+        that:
+          - vault_gl_api_token | default('') | length > 0
+          - vault_gl_project_id | default(0) | int > 0
+        fail_msg: Supply a glrt- token or a create_runner API token and the ID of an existing GitLab project.
+      when: gitlab_runner_effective_token | length == 0
+      no_log: true
+
+    - name: Create a project runner with tags through the current GitLab API
+      ansible.builtin.uri:
+        url: "{{ gitlab_external_url }}/api/v4/user/runners"
+        method: POST
+        headers:
+          PRIVATE-TOKEN: "{{ vault_gl_api_token }}"
+        body_format: json
+        body:
+          runner_type: project_type
+          project_id: "{{ vault_gl_project_id | int }}"
+          description: "{{ gitlab_runner_name }}"
+          tag_list: "{{ gitlab_runner_tags }}"
+          run_untagged: "{{ gitlab_runner_run_untagged | bool }}"
+          locked: true
+          access_level: not_protected
+        status_code: 201
+        timeout: 30
+        use_proxy: false
+      register: gitlab_runner_created
+      changed_when: true
+      when: gitlab_runner_effective_token | length == 0
+      no_log: true
+
+    - name: Preserve a newly created token until local registration succeeds
+      ansible.builtin.copy:
+        dest: /etc/gitlab-runner/.ansible-pending-runner.json
+        owner: root
+        group: root
+        mode: '0600'
+        content: "{{ {'url': gitlab_external_url, 'name': gitlab_runner_name, 'token': gitlab_runner_created.json.token} | to_json }}"
+      when: gitlab_runner_created is not skipped
+      no_log: true
+
+    - name: Use the authentication token returned by GitLab
+      ansible.builtin.set_fact:
+        gitlab_runner_effective_token: "{{ gitlab_runner_created.json.token }}"
+      when: gitlab_runner_created is not skipped
+      no_log: true
+
+    - name: Check authentication token format
+      ansible.builtin.assert:
+        that:
+          - gitlab_runner_effective_token is match('^glrt-')
+        fail_msg: Use a current runner authentication token with the glrt- prefix.
+      no_log: true
+
+    - name: Register Docker executor with privileged DinD and separate volumes
+      ansible.builtin.command:
+        argv:
+          - gitlab-runner
+          - register
+          - --non-interactive
+          - --url
+          - "{{ gitlab_external_url }}"
+          - --token
+          - "{{ gitlab_runner_effective_token }}"
+          - --description
+          - "{{ gitlab_runner_name }}"
+          - --executor
+          - docker
+          - --docker-image
+          - "{{ gitlab_runner_image }}"
+          - --docker-privileged
+          - --docker-volumes
+          - /certs/client
+          - --docker-volumes
+          - /cache
+      changed_when: true
+      notify: Restart GitLab Runner
+      no_log: true
+
+    - name: Remove the temporary token after successful registration
+      ansible.builtin.file:
+        path: /etc/gitlab-runner/.ansible-pending-runner.json
+        state: absent
+      no_log: true
+
+- name: Restrict access to runner credentials
+  ansible.builtin.file:
+    path: /etc/gitlab-runner/config.toml
+    owner: root
+    group: root
+    mode: '0600'
+
+- name: Verify registered runners without exposing their tokens
+  ansible.builtin.command: gitlab-runner verify
+  changed_when: false
+  no_log: true

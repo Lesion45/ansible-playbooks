@@ -1,0 +1,276 @@
+---
+- name: Prepare web-server-2 for GitLab CE and a Docker-in-Docker runner
+  hosts: gitlab_server
+  become: true
+  gather_facts: true
+
+  vars:
+    # Section 2.1 of practice 3 targets a dedicated Ubuntu 22.04 amd64 VM.
+    apt_mirror: "http://mirror.yandex.ru/ubuntu/"
+    gitlab_external_url: "http://{{ ansible_host | default(inventory_hostname) }}"
+    gitlab_registry_port: 5000
+    gitlab_registry_internal_port: 5001
+    gitlab_runner_name: vuz-dind-builder
+    gitlab_runner_image: docker:27-cli
+    gitlab_runner_tags: [dind]
+    gitlab_runner_run_untagged: true
+    gitlab_stop_standalone_nginx: true
+    gitlab_runner_auth_token: "{{ vault_gitlab_runner_auth_token | default('') }}"
+    # A fresh GitLab has no project or runner token yet. Bootstrap first;
+    # registration is enabled automatically when either credential is supplied.
+    gitlab_register_runner: >-
+      {{ (gitlab_runner_auth_token | length > 0)
+         or (vault_gl_api_token | default('') | length > 0) }}
+
+  pre_tasks:
+    - name: Check the supported operating system
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Ubuntu'
+          - ansible_facts['distribution_version'] == '22.04'
+          - ansible_facts['architecture'] == 'x86_64'
+        fail_msg: This playbook targets Ubuntu 22.04 amd64, as required by practice 3 section 2.1.
+
+    - name: Validate public URLs and runner name
+      ansible.builtin.assert:
+        that:
+          - gitlab_external_url is match('^http://[A-Za-z0-9.-]+(:[0-9]+)?$')
+          - gitlab_runner_name is match('^[A-Za-z0-9_-]+$')
+          - gitlab_registry_port | string is match('^[0-9]+$')
+          - gitlab_registry_internal_port | string is match('^[0-9]+$')
+          - 0 < gitlab_registry_port | int < 65536
+          - 0 < gitlab_registry_internal_port | int < 65536
+          - gitlab_registry_port | int != gitlab_registry_internal_port | int
+        fail_msg: Use an HTTP URL without a trailing slash and distinct external/internal registry ports.
+
+  tasks:
+    - name: Configure Ubuntu base, updates, security and backports mirrors
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list
+        owner: root
+        group: root
+        mode: '0644'
+        backup: true
+        content: |
+          # Managed by Ansible: practice 3, section 2.1.
+          deb {{ apt_mirror }} jammy main restricted universe multiverse
+          deb {{ apt_mirror }} jammy-updates main restricted universe multiverse
+          deb {{ apt_mirror }} jammy-security main restricted universe multiverse
+          deb {{ apt_mirror }} jammy-backports main restricted universe multiverse
+      register: gitlab_mirror_config
+
+    - name: Install prerequisites
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - htop
+          - openssh-server
+          - perl
+          - python3-apt
+          - tzdata
+        state: present
+        update_cache: true
+        cache_valid_time: "{{ 0 if gitlab_mirror_config.changed else 3600 }}"
+        lock_timeout: 300
+
+    - name: Enable SSH
+      ansible.builtin.systemd_service:
+        name: ssh
+        enabled: true
+        state: started
+
+    - name: Create the APT keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Download vendor signing keys
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        dest: "/etc/apt/keyrings/{{ item.name }}.asc"
+        owner: root
+        group: root
+        mode: '0644'
+        force: true
+      loop:
+        - name: docker
+          url: https://download.docker.com/linux/ubuntu/gpg
+        - name: gitlab-ce
+          url: https://packages.gitlab.com/gitlab/gitlab-ce/gpgkey
+        - name: gitlab-runner
+          url: https://packages.gitlab.com/runner/gitlab-runner/gpgkey
+      register: gitlab_vendor_keys
+
+    - name: Configure signed vendor repositories
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/{{ item.key }}.asc] {{ item.url }} jammy {{ item.component }}"
+        filename: "{{ item.filename }}"
+        state: present
+        update_cache: false
+      loop:
+        - key: docker
+          url: https://download.docker.com/linux/ubuntu
+          component: stable
+          filename: docker
+        - key: gitlab-ce
+          url: https://packages.gitlab.com/gitlab/gitlab-ce/ubuntu/
+          component: main
+          filename: gitlab_gitlab-ce
+        - key: gitlab-runner
+          url: https://packages.gitlab.com/runner/gitlab-runner/ubuntu/
+          component: main
+          filename: runner_gitlab-runner
+      register: gitlab_vendor_repositories
+
+    - name: Refresh package metadata after repository or key changes
+      ansible.builtin.apt:
+        update_cache: true
+        lock_timeout: 300
+      when: gitlab_vendor_repositories.changed or gitlab_vendor_keys.changed
+
+    - name: Install Docker Engine, Buildx and Compose
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        lock_timeout: 300
+
+    - name: Enable Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Inspect existing host services
+      ansible.builtin.service_facts:
+
+    - name: Release port 80 from the standalone Nginx installed in practice 1
+      ansible.builtin.systemd_service:
+        name: nginx
+        enabled: false
+        state: stopped
+      when:
+        - gitlab_stop_standalone_nginx | bool
+        - "'nginx.service' in ansible_facts['services']"
+
+    - name: Install GitLab CE
+      ansible.builtin.apt:
+        name: gitlab-ce
+        state: present
+        lock_timeout: 300
+      environment:
+        EXTERNAL_URL: "{{ gitlab_external_url }}"
+      notify: Reconfigure GitLab
+
+    - name: Configure GitLab and its built-in registry
+      ansible.builtin.blockinfile:
+        path: /etc/gitlab/gitlab.rb
+        marker: '# {mark} ANSIBLE PRACTICE 3 GITLAB'
+        owner: root
+        group: root
+        mode: '0600'
+        backup: true
+        block: |
+          external_url {{ gitlab_external_url | to_json }}
+          letsencrypt['enable'] = false
+          gitlab_rails['registry_enabled'] = true
+          registry_external_url {{ ('http://' ~ (gitlab_external_url | urlsplit('hostname')) ~ ':' ~ (gitlab_registry_port | string)) | to_json }}
+          registry['enable'] = true
+          registry['registry_http_addr'] = '127.0.0.1:{{ gitlab_registry_internal_port }}'
+          gitlab_rails['registry_api_url'] = 'http://127.0.0.1:{{ gitlab_registry_internal_port }}'
+          registry_nginx['enable'] = true
+          registry_nginx['listen_port'] = {{ gitlab_registry_port }}
+          registry_nginx['listen_https'] = false
+      notify: Reconfigure GitLab
+
+    - name: Apply GitLab configuration before readiness checks
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable GitLab supervision
+      ansible.builtin.systemd_service:
+        name: gitlab-runsvdir
+        enabled: true
+        state: started
+
+    - name: Wait for GitLab application readiness from loopback
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ (gitlab_external_url | urlsplit('port')) | default(80, true) }}/-/readiness?all=1"
+        headers:
+          Host: "{{ gitlab_external_url | urlsplit('netloc') }}"
+        status_code: 200
+        timeout: 10
+        use_proxy: false
+      register: gitlab_readiness
+      until: gitlab_readiness.status | default(0) == 200
+      retries: 90
+      delay: 10
+      changed_when: false
+
+    - name: Check the registry endpoint without credentials
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ gitlab_registry_port }}/v2/"
+        headers:
+          Host: "{{ gitlab_external_url | urlsplit('hostname') }}:{{ gitlab_registry_port }}"
+        status_code: [200, 401]
+        timeout: 10
+        use_proxy: false
+      register: gitlab_registry_readiness
+      until: gitlab_registry_readiness.status | default(0) in [200, 401]
+      retries: 30
+      delay: 5
+      changed_when: false
+
+    - name: Install GitLab Runner
+      ansible.builtin.apt:
+        name: gitlab-runner
+        state: present
+        lock_timeout: 300
+
+    - name: Allow the runner service to access Docker
+      ansible.builtin.user:
+        name: gitlab-runner
+        groups: docker
+        append: true
+      notify: Restart GitLab Runner
+
+    - name: Register the project runner when credentials are provided
+      ansible.builtin.include_tasks: tasks/register-runner.yml
+      when: gitlab_register_runner | bool
+
+    - name: Enable the runner service
+      ansible.builtin.systemd_service:
+        name: gitlab-runner
+        enabled: true
+        state: started
+
+    - name: Apply runner service changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Explain the next step after a clean bootstrap
+      ansible.builtin.debug:
+        msg:
+          - "GitLab is available at {{ gitlab_external_url }}; registry port is {{ gitlab_registry_port }}."
+          - "Runner is installed. Create a GitLab project and add glrt- credentials to Vault, then rerun this playbook."
+          - "See playbooks/README.md; the initial root password is in /etc/gitlab/initial_root_password on the VM."
+      when: not (gitlab_register_runner | bool)
+
+  handlers:
+    - name: Reconfigure GitLab
+      ansible.builtin.command: gitlab-ctl reconfigure
+      async: 1800
+      poll: 15
+      changed_when: true
+
+    - name: Restart GitLab Runner
+      ansible.builtin.systemd_service:
+        name: gitlab-runner
+        state: restarted

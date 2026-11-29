@@ -1,0 +1,10 @@
+---
+# Copy to vault.yml, fill in ONE option, then encrypt with ansible-vault.
+# Preferred: project Settings -> CI/CD -> Runners -> New project runner.
+# Set tag dind and enable Run untagged jobs in GitLab before copying the token.
+vault_gitlab_runner_auth_token: ""
+
+# Alternative: API token with create_runner scope and an existing project ID.
+# The API token owner must be an administrator or have the required Owner role.
+vault_gl_api_token: ""
+vault_gl_project_id: 0
