@@ -1,0 +1,5 @@
+# Teaching exercise. Use together with the main Compose file, then restore it.
+services:
+  backend:
+    environment:
+      DATABASE_URL: postgres://notes:${DB_PASSWORD:?Set DB_PASSWORD}@localhost:5432/notes

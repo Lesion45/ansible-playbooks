@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#111827" />
+    <title>Notes — DevOps Stack</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar"><a class="brand" href="/">N<span>otes</span><span class="brand-dot">.</span></a><span class="stack-label">DOCKER / ПРАКТИКА 02</span></header>
+      <main>
+        <section class="intro"><p class="eyebrow">МАЛЕНЬКИЕ МЫСЛИ. НАДЁЖНОЕ ХРАНЕНИЕ.</p><h1>Место для<br />ваших заметок<span>.</span></h1><p class="subtitle">Запишите идею, сохраните команду или составьте план.<br />Остальное берёт на себя ваш стек.</p><div id="health" class="health" role="status">Проверяем подключение…</div></section>
+        <section class="workspace" aria-label="Работа с заметками">
+          <form id="note-form" class="composer"><div class="section-title"><span class="number">01</span><h2>Новая заметка</h2></div><label for="title">Заголовок</label><input id="title" name="title" maxlength="200" placeholder="С чего начнём?" required /><label for="body">Текст</label><textarea id="body" name="body" maxlength="60000" rows="6" placeholder="Всё, что важно не забыть…"></textarea><p id="form-message" class="message" role="status" aria-live="polite"></p><button type="submit" id="save-button">Сохранить заметку <span aria-hidden="true">↗</span></button></form>
+          <div class="collection"><div class="section-title"><span class="number">02</span><h2>Сохранённое <span id="note-count">0</span></h2><button id="refresh" class="refresh" type="button" aria-label="Обновить заметки">↻</button></div><p id="list-message" class="message" role="status" aria-live="polite"></p><div id="notes" class="notes" aria-live="polite"></div></div>
+        </section>
+      </main>
+      <footer><span>Vite → Nginx TLS → Go → PostgreSQL</span><span id="release">Практика 2 · DevOps</span></footer>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

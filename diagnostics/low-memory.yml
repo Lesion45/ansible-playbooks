@@ -1,0 +1,6 @@
+services:
+  backend:
+    deploy:
+      resources:
+        limits:
+          memory: 64M

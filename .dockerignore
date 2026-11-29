@@ -1,0 +1,12 @@
+.git
+.idea
+.env
+.env.*
+!.env.example
+**/node_modules
+**/dist
+**/bin
+**/*.test
+**/*.log
+nginx/ssl
+reports

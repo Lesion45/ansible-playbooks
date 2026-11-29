@@ -1,0 +1,11 @@
+.idea/
+.env
+.env.*
+!.env.example
+nginx/ssl/
+node_modules/
+frontend/dist/
+backend/bin/
+*.test
+*.log
+reports/

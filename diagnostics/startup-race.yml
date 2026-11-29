@@ -1,0 +1,10 @@
+# Requires a current Docker Compose with the !reset tag.
+# Remove readiness ordering and deliberately delay the database by 15 seconds.
+services:
+  db:
+    healthcheck: !reset null
+    entrypoint: ["/bin/sh", "-c", "sleep 15; exec /usr/local/bin/docker-entrypoint.sh postgres"]
+  backend:
+    depends_on:
+      db:
+        condition: service_started
