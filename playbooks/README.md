@@ -1,12 +1,17 @@
 # Практика 3, раздел 2.1: GitLab CE и Runner на web-server-2
 
 Основной playbook: **`playbooks/gitlab-vm.yml`**.
-Он предназначен для отдельной **Ubuntu 22.04 amd64** из условия задания.
+Поддерживаются **Debian 12 (bookworm), Debian 13 (trixie) и Ubuntu 22.04 (jammy)**,
+архитектура amd64. ОС и codename определяются по Ansible facts; проверку ОС
+нельзя убирать, чтобы не смешать Debian и Ubuntu repositories.
 Используются только встроенные модули Ansible; отдельные collections не нужны.
 
 ## Что делает playbook
 
-1. Настраивает Yandex APT mirror: base, updates, security и backports.
+1. Выбирает репозитории по ОС. Для Debian восстанавливает подписанные base,
+   updates и security в `debian.sources`, убирает ошибочные строки Ubuntu из
+   legacy `.list` файлов с резервной копией. Основное зеркало — Yandex Debian,
+   security — официальный Debian security. Для Ubuntu использует Yandex Ubuntu.
 2. Устанавливает зависимости, включает SSH.
 3. Добавляет подписанные репозитории Docker, GitLab CE и GitLab Runner.
 4. Устанавливает Docker Engine, Buildx и Compose plugin, включает Docker.
@@ -37,6 +42,23 @@ nano playbooks/inventory.ini
 Замените `REPLACE_WITH_WEB_SERVER_2_IP` на **реальный** адрес web-server-2.
 Пароли в inventory не указывайте. Пользователь `admin` должен иметь право
 выполнять команды через sudo. Для SSH-ключа уберите `--ask-pass` из примеров.
+
+## Восстановление после ошибки Ubuntu Jammy на Debian
+
+Ошибка Missing key `871920D1991BC93C` в этой ситуации вызвана источниками
+Ubuntu в Debian. Импорт ключей Ubuntu и отключение проверки подписей её не
+исправляют: нужны пакеты и репозитории своей ОС.
+
+Обновите репозиторий и повторите запуск `playbooks/gitlab-vm.yml` с начала.
+В Semaphore используйте обычный новый запуск, без Start at task: исправление
+APT выполняется до первой установки пакетов. Строки Ubuntu, включая ошибочные
+Docker/GitLab Ubuntu repositories, удаляются из `/etc/apt/sources.list` и
+`/etc/apt/sources.list.d/*.list`; изменённые файлы получают backup.
+Дальнейшие vendor repositories выбираются для `debian` и фактического codename.
+
+Если в inventory или Variable Group вручную задан Ubuntu `apt_mirror`, удалите
+это значение. Debian использует `/usr/share/keyrings/debian-archive-keyring.gpg`;
+если штатного keyring нет, playbook останавливается с пояснением.
 
 ## Первый запуск на чистой VM
 
@@ -139,10 +161,18 @@ ansible-playbook -i playbooks/inventory.example.ini playbooks/gitlab-vm.yml --li
 статического import задач Runner, `--list-hosts` и yamllint. Проверка прошла
 на Ansible Core 2.20.11 в изолированном контейнере без подключения к VM.
 
+Исправление Debian дополнительно проверено на Debian 13 (trixie): сначала
+созданы ошибочные Jammy sources и Ubuntu vendor repositories, затем выполнены
+реальные задачи восстановления APT из playbook. Восстановление native Debian
+sources, установка prerequisites и обновление метаданных Debian/Docker/GitLab
+CE/Runner прошли с включённой проверкой подписей (`failed=0`). GitLab и Docker
+Engine в этом тесте не устанавливались; на пользовательскую VM тест не подключался.
+
 ## Исправления исходного примера
 
 - `cache_valid_time` вместо несуществующего `update_cache_valid_time`.
 - Отдельные APT pockets, включая security; `signed-by` вместо устаревшего `apt_key`.
+- Автоматический выбор Debian/Ubuntu sources и безопасная остановка на неподдерживаемой ОС.
 - Ruby-вызовы `external_url "..."` и `registry_external_url "..."` без `=`.
 - `registry_enabled`, раздельные порты public/internal.
 - Reconfigure только при изменениях и корректная проверка readiness.
@@ -154,4 +184,6 @@ ansible-playbook -i playbooks/inventory.example.ini playbooks/gitlab-vm.yml --li
 Источники: раздел 2.1 предоставленного задания и официальная документация:
 [runner registration](https://docs.gitlab.com/runner/register/),
 [runner creation API](https://docs.gitlab.com/api/users/#create-a-runner-linked-to-a-user),
-[registry](https://docs.gitlab.com/administration/packages/container_registry/).
+[registry](https://docs.gitlab.com/administration/packages/container_registry/),
+[GitLab platforms](https://docs.gitlab.com/install/package/),
+[Docker Debian](https://docs.docker.com/engine/install/debian/).

@@ -5,8 +5,11 @@
   gather_facts: true
 
   vars:
-    # Section 2.1 of practice 3 targets a dedicated Ubuntu 22.04 amd64 VM.
-    apt_mirror: "http://mirror.yandex.ru/ubuntu/"
+    # Select repositories for the actual OS; never mix Debian and Ubuntu.
+    gitlab_repository_os: "{{ ansible_facts['distribution'] | lower }}"
+    gitlab_repository_suite: "{{ ansible_facts['distribution_release'] }}"
+    apt_mirror: "{{ 'http://mirror.yandex.ru/ubuntu/' if ansible_facts['distribution'] == 'Ubuntu' else 'http://mirror.yandex.ru/debian/' }}"
+    apt_security_mirror: http://security.debian.org/debian-security
     gitlab_external_url: "http://{{ ansible_host | default(inventory_hostname) }}"
     gitlab_registry_port: 5000
     gitlab_registry_internal_port: 5001
@@ -23,6 +26,26 @@
          or (vault_gl_api_token | default('') | length > 0) }}
 
   pre_tasks:
+    - name: Check the supported operating system before changing repositories
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['architecture'] == 'x86_64'
+          - >-
+            (ansible_facts['distribution'] == 'Debian'
+             and ansible_facts['distribution_major_version'] in ['12', '13']
+             and gitlab_repository_suite in ['bookworm', 'trixie'])
+            or (ansible_facts['distribution'] == 'Ubuntu'
+                and ansible_facts['distribution_version'] == '22.04'
+                and gitlab_repository_suite == 'jammy')
+        fail_msg: Supported targets are Debian 12/13 amd64 and Ubuntu 22.04 amd64. Do not bypass this OS check.
+
+    - name: Reject an Ubuntu mirror on Debian
+      ansible.builtin.assert:
+        that:
+          - "'/ubuntu' not in apt_mirror"
+        fail_msg: Debian needs a Debian mirror; remove any Ubuntu apt_mirror override from inventory or Semaphore.
+      when: ansible_facts['distribution'] == 'Debian'
+
     - name: Validate public URLs and runner name
       ansible.builtin.assert:
         that:
@@ -36,6 +59,77 @@
         fail_msg: Use an HTTP URL without a trailing slash and distinct external/internal registry ports.
 
   tasks:
+    - name: Find legacy APT source files for Debian recovery
+      ansible.builtin.find:
+        paths:
+          - /etc/apt
+          - /etc/apt/sources.list.d
+        patterns: '*.list'
+        file_type: file
+        recurse: false
+      register: gitlab_legacy_source_files
+      when: ansible_facts['distribution'] == 'Debian'
+
+    - name: Remove Ubuntu sources left on Debian by the previous playbook
+      ansible.builtin.replace:
+        path: "{{ item.path }}"
+        regexp: '(?m)^[ \t]*deb(?:-src)?[ \t]+[^\n]*https?://[^ \t\n]*/ubuntu(?:/[^\n]*|[ \t][^\n]*)(?:\n|$)'
+        replace: ''
+        backup: true
+      loop: "{{ gitlab_legacy_source_files.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path }}"
+      register: gitlab_foreign_sources
+      when: ansible_facts['distribution'] == 'Debian'
+
+    - name: Consolidate legacy Debian base mirrors into debian.sources
+      ansible.builtin.replace:
+        path: "{{ item.path }}"
+        regexp: '(?m)^[ \t]*deb(?:-src)?[ \t]+(?:\[[^\]\n]+\][ \t]+)?https?://(?:deb\.debian\.org|security\.debian\.org|mirror\.yandex\.ru)/(?:debian|debian-security)(?:/[^\n]*|[ \t][^\n]*)(?:\n|$)'
+        replace: ''
+        backup: true
+      loop: "{{ gitlab_legacy_source_files.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path }}"
+      register: gitlab_legacy_debian_sources
+      when: ansible_facts['distribution'] == 'Debian'
+
+    - name: Inspect the native Debian archive keyring
+      ansible.builtin.stat:
+        path: /usr/share/keyrings/debian-archive-keyring.gpg
+      register: gitlab_debian_keyring
+      when: ansible_facts['distribution'] == 'Debian'
+
+    - name: Require the native Debian archive trust store
+      ansible.builtin.assert:
+        that:
+          - gitlab_debian_keyring.stat.exists
+        fail_msg: Restore the official debian-archive-keyring package before proceeding; Ubuntu signing keys are not a repair for Debian.
+      when: ansible_facts['distribution'] == 'Debian'
+
+    - name: Restore signed Debian base, updates and security sources
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/debian.sources
+        owner: root
+        group: root
+        mode: '0644'
+        backup: true
+        content: |
+          # Managed by Ansible: native Debian repositories only.
+          Types: deb
+          URIs: {{ apt_mirror }}
+          Suites: {{ gitlab_repository_suite }} {{ gitlab_repository_suite }}-updates
+          Components: main contrib non-free non-free-firmware
+          Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+          Types: deb
+          URIs: {{ apt_security_mirror }}
+          Suites: {{ gitlab_repository_suite }}-security
+          Components: main contrib non-free non-free-firmware
+          Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+      register: gitlab_debian_mirror_config
+      when: ansible_facts['distribution'] == 'Debian'
+
     - name: Configure Ubuntu base, updates, security and backports mirrors
       ansible.builtin.copy:
         dest: /etc/apt/sources.list
@@ -50,6 +144,7 @@
           deb {{ apt_mirror }} jammy-security main restricted universe multiverse
           deb {{ apt_mirror }} jammy-backports main restricted universe multiverse
       register: gitlab_mirror_config
+      when: ansible_facts['distribution'] == 'Ubuntu'
 
     - name: Install prerequisites
       ansible.builtin.apt:
@@ -64,7 +159,11 @@
           - tzdata
         state: present
         update_cache: true
-        cache_valid_time: "{{ 0 if gitlab_mirror_config.changed else 3600 }}"
+        cache_valid_time: >-
+          {{ 0 if (gitlab_mirror_config.changed
+                   or gitlab_debian_mirror_config.changed
+                   or gitlab_foreign_sources.changed
+                   or gitlab_legacy_debian_sources.changed) else 3600 }}
         lock_timeout: 300
 
     - name: Enable SSH
@@ -91,7 +190,7 @@
         force: true
       loop:
         - name: docker
-          url: https://download.docker.com/linux/ubuntu/gpg
+          url: "https://download.docker.com/linux/{{ gitlab_repository_os }}/gpg"
         - name: gitlab-ce
           url: https://packages.gitlab.com/gitlab/gitlab-ce/gpgkey
         - name: gitlab-runner
@@ -100,21 +199,21 @@
 
     - name: Configure signed vendor repositories
       ansible.builtin.apt_repository:
-        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/{{ item.key }}.asc] {{ item.url }} jammy {{ item.component }}"
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/{{ item.key }}.asc] {{ item.url }} {{ gitlab_repository_suite }} {{ item.component }}"
         filename: "{{ item.filename }}"
         state: present
         update_cache: false
       loop:
         - key: docker
-          url: https://download.docker.com/linux/ubuntu
+          url: "https://download.docker.com/linux/{{ gitlab_repository_os }}"
           component: stable
           filename: docker
         - key: gitlab-ce
-          url: https://packages.gitlab.com/gitlab/gitlab-ce/ubuntu/
+          url: "https://packages.gitlab.com/gitlab/gitlab-ce/{{ gitlab_repository_os }}/"
           component: main
           filename: gitlab_gitlab-ce
         - key: gitlab-runner
-          url: https://packages.gitlab.com/runner/gitlab-runner/ubuntu/
+          url: "https://packages.gitlab.com/runner/gitlab-runner/{{ gitlab_repository_os }}/"
           component: main
           filename: runner_gitlab-runner
       register: gitlab_vendor_repositories
