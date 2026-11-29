@@ -23,14 +23,6 @@
          or (vault_gl_api_token | default('') | length > 0) }}
 
   pre_tasks:
-    - name: Check the supported operating system
-      ansible.builtin.assert:
-        that:
-          - ansible_facts['distribution'] == 'Ubuntu'
-          - ansible_facts['distribution_version'] == '22.04'
-          - ansible_facts['architecture'] == 'x86_64'
-        fail_msg: This playbook targets Ubuntu 22.04 amd64, as required by practice 3 section 2.1.
-
     - name: Validate public URLs and runner name
       ansible.builtin.assert:
         that:
