@@ -1,5 +1,7 @@
 # Практика 3, раздел 2.1: GitLab CE и Runner на web-server-2
 
+Продолжение задания: [CI/CD, подготовка web-server-1, canary и blue/green](../docs/practice-3.md).
+
 Основной playbook: **`playbooks/gitlab-vm.yml`**.
 Поддерживаются **Debian 12 (bookworm), Debian 13 (trixie) и Ubuntu 22.04 (jammy)**,
 архитектура amd64. ОС и codename определяются по Ansible facts; проверку ОС

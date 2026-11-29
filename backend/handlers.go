@@ -29,6 +29,7 @@ func newHandler(store noteStore) http.Handler {
 	mux.HandleFunc("POST /api/notes", a.addNote)
 	mux.HandleFunc("GET /api/notes/{id}", a.getNote)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-App-Version", version)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		mux.ServeHTTP(w, r)
 	})

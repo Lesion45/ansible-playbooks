@@ -1,0 +1,15 @@
+services:
+  nginx:
+    image: nginx:1.28-alpine
+    entrypoint: [nginx]
+    command: ["-g", "daemon off;"]
+    ports: ["9440:8443"]
+    volumes:
+      - ./edge/conf.d:/etc/nginx/conf.d:ro
+      - ./edge/tls:/etc/nginx/ssl:ro
+    networks: [bluegreen]
+    restart: unless-stopped
+networks:
+  bluegreen:
+    external: true
+    name: ${BG_NETWORK:?Missing BG_NETWORK}

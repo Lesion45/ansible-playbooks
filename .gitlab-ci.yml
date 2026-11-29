@@ -1,0 +1,277 @@
+---
+stages: [verify, build, deploy]
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+    - when: never
+
+variables:
+  DEPLOY_STRATEGY: stable
+  DEPLOY_USER: admin
+  DEPLOY_SSH_PORT: "22"
+  DEPLOY_COLOR: blue
+  GOMODCACHE: "$CI_PROJECT_DIR/.cache/go-mod"
+  GOCACHE: "$CI_PROJECT_DIR/.cache/go-build"
+  NPM_CONFIG_CACHE: "$CI_PROJECT_DIR/.cache/npm"
+
+default:
+  interruptible: true
+
+.go-base:
+  image: golang:1.27-alpine
+  cache:
+    key:
+      files: [backend/go.sum]
+      prefix: go
+    paths: [.cache/go-mod/, .cache/go-build/]
+
+.node-base:
+  image: node:22-alpine
+  cache:
+    key:
+      files: [frontend/package-lock.json]
+      prefix: npm
+    paths: [.cache/npm/]
+
+.dind-build:
+  image: docker:27-cli
+  stage: build
+  tags: [dind]
+  needs: ["lint:go", "lint:frontend", "test:unit", "deps:list"]
+  services:
+    - name: docker:27-dind
+      alias: docker
+      entrypoint: ["/bin/sh", "-c"]
+      command:
+        - 'exec dockerd-entrypoint.sh --insecure-registry="$CI_REGISTRY"'
+      variables:
+        HEALTHCHECK_TCP_PORT: "2376"
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: /certs/client
+  before_script:
+    - apk add --no-cache openssl
+  rules:
+    - if: '$DEPLOY_STRATEGY == "bluegreen-rollback"'
+      when: never
+    - when: on_success
+
+.ssh-base:
+  image: python:3.12-alpine
+  stage: deploy
+  interruptible: false
+  resource_group: web-server-1
+  needs: ["build:backend", "build:frontend", "build:nginx"]
+  before_script:
+    - apk add --no-cache openssh-client
+  artifacts:
+    when: always
+    paths: [.ci-out/]
+    expire_in: 7 days
+    reports:
+      dotenv: .ci-out/release.env
+
+.smoke-base:
+  image: python:3.12-alpine
+  stage: deploy
+  after_script:
+    - python ci/release_env.py
+  artifacts:
+    paths: [.ci-out/release.env]
+    reports:
+      dotenv: .ci-out/release.env
+    expire_in: 7 days
+
+lint:go:
+  image: golangci/golangci-lint:v2.15.0
+  stage: verify
+  needs: []
+  script:
+    - cd backend
+    - golangci-lint run --config ../.golangci.yml --timeout 5m
+
+lint:frontend:
+  extends: .node-base
+  stage: verify
+  needs: []
+  script:
+    - cd frontend
+    - npm ci --no-audit --no-fund
+    - npm run lint
+
+test:unit:
+  extends: .go-base
+  stage: verify
+  needs: []
+  script:
+    - sh ci/test-go.sh
+  artifacts:
+    when: always
+    paths: [backend/test-output.txt, backend/junit.xml]
+    reports:
+      junit: backend/junit.xml
+    expire_in: 7 days
+
+test:deployment:
+  image: python:3.12-alpine
+  stage: verify
+  needs: []
+  script:
+    - python -m unittest discover -s deploy/tests -v
+
+deps:list:
+  extends: .go-base
+  stage: verify
+  needs: []
+  before_script:
+    - apk add --no-cache nodejs npm
+  script:
+    - cd backend
+    - go mod download
+    - go list -m all > ../go.mod.all
+    - cd ../frontend
+    - npm ci --no-audit --no-fund
+    - npm ls --all > ../npm.ls
+  artifacts:
+    paths: [go.mod.all, npm.ls]
+    expire_in: 7 days
+
+build:backend:
+  extends: .dind-build
+  needs: ["lint:go", "lint:frontend", "test:unit", "test:deployment", "deps:list"]
+  script: ["sh ci/build.sh backend"]
+
+build:frontend:
+  extends: .dind-build
+  needs: ["lint:go", "lint:frontend", "test:unit", "test:deployment", "deps:list"]
+  script: ["sh ci/build.sh frontend"]
+
+build:nginx:
+  extends: .dind-build
+  needs: ["lint:go", "lint:frontend", "test:unit", "test:deployment", "deps:list"]
+  script: ["sh ci/build.sh nginx"]
+
+deploy:
+  extends: .ssh-base
+  script: ["python ci/ship.py stable"]
+  environment:
+    name: production
+    url: "https://$DEPLOY_HOST:8443"
+  rules:
+    - if: '$DEPLOY_STRATEGY == "stable" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+      when: manual
+      allow_failure: false
+    - when: never
+
+smoke:
+  extends: .smoke-base
+  needs: [deploy]
+  script:
+    - python ci/smoke.py --url "https://$DEPLOY_HOST:8443" --expected-tag "${DEPLOYED_TAG:-${IMAGE_TAG:-${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}}}" --crud
+  rules:
+    - if: '$DEPLOY_STRATEGY == "stable" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+    - when: never
+
+canary:
+  extends: .ssh-base
+  script: ["python ci/ship.py canary"]
+  environment:
+    name: canary
+    url: "https://$DEPLOY_HOST:8444"
+  rules:
+    - if: '$DEPLOY_STRATEGY == "canary" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+      when: manual
+      allow_failure: false
+    - when: never
+
+canary:check:
+  extends: .smoke-base
+  needs: [canary]
+  script:
+    - python ci/smoke.py --url "https://$DEPLOY_HOST:8444" --expected-tag "${DEPLOYED_TAG:-${IMAGE_TAG:-${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}}}" --requests 100 --min-success 99 --crud
+  rules:
+    - if: '$DEPLOY_STRATEGY == "canary" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+    - when: never
+
+canary:promote:
+  extends: .ssh-base
+  needs: ["canary:check"]
+  script: ["python ci/ship.py promote-canary"]
+  environment:
+    name: production
+    url: "https://$DEPLOY_HOST:8443"
+  rules:
+    - if: '$DEPLOY_STRATEGY == "canary" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+      when: manual
+      allow_failure: false
+    - when: never
+
+canary:promoted-smoke:
+  extends: .smoke-base
+  needs: ["canary:promote"]
+  script:
+    - python ci/smoke.py --url "https://$DEPLOY_HOST:8443" --expected-tag "${DEPLOYED_TAG:-${IMAGE_TAG:-${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}}}" --crud
+  rules:
+    - if: '$DEPLOY_STRATEGY == "canary" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+    - when: never
+
+bluegreen:stage:
+  extends: .ssh-base
+  script: ["python ci/ship.py color"]
+  rules:
+    - if: '$DEPLOY_STRATEGY == "bluegreen" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+      when: manual
+      allow_failure: false
+    - when: never
+
+bluegreen:check:
+  extends: .smoke-base
+  needs: ["bluegreen:stage"]
+  script:
+    - PORT=9443; if [ "${DEPLOYED_COLOR:-$DEPLOY_COLOR}" = green ]; then PORT=9445; fi
+    - python ci/smoke.py --url "https://$DEPLOY_HOST:$PORT" --expected-tag "${DEPLOYED_TAG:-${IMAGE_TAG:-${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}}}" --crud
+  rules:
+    - if: '$DEPLOY_STRATEGY == "bluegreen" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+    - when: never
+
+bluegreen:switch:
+  extends: .ssh-base
+  needs: ["bluegreen:check"]
+  script: ["python ci/ship.py switch"]
+  environment:
+    name: bluegreen
+    url: "https://$DEPLOY_HOST:9440"
+  rules:
+    - if: '$DEPLOY_STRATEGY == "bluegreen" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+      when: manual
+      allow_failure: false
+    - when: never
+
+bluegreen:public-smoke:
+  extends: .smoke-base
+  needs: ["bluegreen:switch"]
+  script:
+    - python ci/smoke.py --url "https://$DEPLOY_HOST:9440" --expected-tag "${DEPLOYED_TAG:-${IMAGE_TAG:-${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}}}"
+  rules:
+    - if: '$DEPLOY_STRATEGY == "bluegreen" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/)'
+    - when: never
+
+bluegreen:rollback:
+  extends: .ssh-base
+  needs: []
+  script: ["python ci/ship.py rollback"]
+  environment:
+    name: bluegreen
+    url: "https://$DEPLOY_HOST:9440"
+  rules:
+    - if: '$DEPLOY_STRATEGY == "bluegreen-rollback" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: false
+    - when: never

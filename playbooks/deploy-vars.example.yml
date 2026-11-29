@@ -1,0 +1,6 @@
+---
+deploy_user: admin
+deploy_registry: 192.168.0.202:5000
+deploy_registry_image: 192.168.0.202:5000/devops-stack/devops-stack
+# Replace the entire value with the single line from devops-stack-ci.pub.
+deploy_public_key: "REPLACE_WITH_YOUR_PUBLIC_SSH_KEY"

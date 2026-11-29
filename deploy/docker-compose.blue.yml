@@ -1,0 +1,11 @@
+# Combine with docker-compose.deploy.yml, using project devops-stack-blue.
+services:
+  nginx:
+    networks:
+      default: {}
+      bluegreen:
+        aliases: [nginx-blue]
+networks:
+  bluegreen:
+    external: true
+    name: ${BG_NETWORK:?Missing BG_NETWORK}

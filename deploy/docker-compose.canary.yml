@@ -1,0 +1,35 @@
+services:
+  backend-canary:
+    image: ${REGISTRY_IMAGE:?Missing REGISTRY_IMAGE}/backend:${IMAGE_TAG:?Missing IMAGE_TAG}
+    environment:
+      DB_HOST: db
+      DB_NAME: notes
+      DB_USER: notes
+      DB_PASSWORD: ${DB_PASSWORD:?Missing DB_PASSWORD}
+    healthcheck:
+      test: ["CMD", "/app/healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      resources:
+        limits: {memory: 256M, cpus: "1"}
+    stop_grace_period: 15s
+    restart: unless-stopped
+    networks: [stable]
+  nginx-canary:
+    image: ${REGISTRY_IMAGE:?Missing REGISTRY_IMAGE}/nginx:${IMAGE_TAG:?Missing IMAGE_TAG}
+    environment:
+      HTTPS_PORT: "8444"
+    ports: ["8444:8443"]
+    volumes:
+      - ./nginx-canary.conf:/etc/nginx/templates/notes.conf.template:ro
+    depends_on:
+      backend-canary:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [stable]
+networks:
+  stable:
+    external: true
+    name: ${STABLE_NETWORK:?Missing STABLE_NETWORK}

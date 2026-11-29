@@ -1,0 +1,162 @@
+---
+- name: Prepare the application VM for controlled GitLab CI deployments
+  hosts: app_server
+  become: true
+  vars:
+    deploy_user: admin
+    deploy_registry: 192.168.0.202:5000
+    deploy_registry_image: 192.168.0.202:5000/devops-stack/devops-stack
+    deploy_public_key: "{{ vault_deploy_public_key | default('') }}"
+    docker_os: "{{ ansible_facts['distribution'] | lower }}"
+    docker_suite: "{{ ansible_facts['distribution_release'] }}"
+  pre_tasks:
+    - name: Require supported native repositories and an existing SSH account
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['architecture'] == 'x86_64'
+          - >-
+            (ansible_facts['distribution'] == 'Debian'
+             and ansible_facts['distribution_major_version'] in ['12', '13'])
+            or (ansible_facts['distribution'] == 'Ubuntu'
+                and ansible_facts['distribution_version'] == '22.04')
+          - deploy_user is match('^[a-z_][a-z0-9_-]*$')
+          - deploy_registry is match('^[A-Za-z0-9.-]+:[0-9]+$')
+          - deploy_registry_image is match('^[A-Za-z0-9.-]+:[0-9]+/[a-z0-9_./-]+$')
+          - deploy_registry_image.startswith(deploy_registry + '/')
+          - deploy_public_key is match('^ssh-(ed25519|rsa) [A-Za-z0-9+/=]+( .*)?$')
+        fail_msg: Set the actual registry/project and a public CI SSH key; Debian 12/13 or Ubuntu 22.04 amd64 is required.
+    - name: Find the existing deployment account
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ deploy_user }}"
+  tasks:
+    - name: Install prerequisites from the native distribution
+      ansible.builtin.apt:
+        name: [ca-certificates, python3, openssl, sudo]
+        update_cache: true
+        state: present
+    - name: Create APT keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+    - name: Install the official Docker signing key
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/{{ docker_os }}/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        mode: '0644'
+    - name: Configure the Docker repository for the actual distribution
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/{{ docker_os }} {{ docker_suite }} stable"
+        filename: docker
+        state: present
+    - name: Install Docker and Compose
+      ansible.builtin.apt:
+        name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+        update_cache: true
+        state: present
+    - name: Create root-owned directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: /etc/docker, mode: '0755'}
+        - {path: /opt/devops-stack, mode: '0700'}
+        - {path: /usr/local/lib/devops-stack, mode: '0755'}
+        - {path: /var/lib/devops-stack, mode: '0755'}
+    - name: Inspect existing Docker daemon configuration
+      ansible.builtin.stat:
+        path: /etc/docker/daemon.json
+      register: deploy_daemon
+    - name: Read existing Docker daemon configuration
+      ansible.builtin.slurp:
+        src: /etc/docker/daemon.json
+      register: deploy_daemon_content
+      when: deploy_daemon.stat.exists
+    - name: Preserve existing daemon options and allow the explicit lab HTTP registry
+      ansible.builtin.set_fact:
+        deploy_daemon_options: "{{ (deploy_daemon_content.content | b64decode | from_json) if deploy_daemon.stat.exists else {} }}"
+    - name: Write validated Docker daemon configuration
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        content: >-
+          {{ deploy_daemon_options | combine({'insecure-registries':
+             ((deploy_daemon_options['insecure-registries'] | default([])) + [deploy_registry]) | unique | list}) | to_nice_json }}
+        owner: root
+        group: root
+        mode: '0644'
+        validate: /usr/bin/dockerd --validate --config-file=%s
+      notify: Restart Docker
+    - name: Enable Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+    - name: Apply the registry setting before any later deployment
+      ansible.builtin.meta: flush_handlers
+    - name: Create incoming request directory
+      ansible.builtin.file:
+        path: /var/lib/devops-stack/incoming
+        owner: "{{ deploy_user }}"
+        group: "{{ ansible_facts['getent_passwd'][deploy_user][2] }}"
+        state: directory
+        mode: '0700'
+    - name: Install fixed Compose and proxy configurations
+      ansible.builtin.copy:
+        src: "../deploy/{{ item }}"
+        dest: "/usr/local/lib/devops-stack/{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - docker-compose.deploy.yml
+        - docker-compose.canary.yml
+        - docker-compose.blue.yml
+        - docker-compose.green.yml
+        - docker-compose.edge.yml
+        - nginx-canary.conf
+    - name: Install the deployment controller
+      ansible.builtin.copy:
+        src: ../deploy/stackctl.py
+        dest: /usr/local/sbin/devops-stack-ctl
+        owner: root
+        group: root
+        mode: '0755'
+    - name: Restrict the controller to this registry project
+      ansible.builtin.copy:
+        dest: /etc/devops-stack.json
+        content: "{{ {'deploy_user': deploy_user, 'registry': deploy_registry, 'registry_image': deploy_registry_image} | to_nice_json }}\n"
+        owner: root
+        group: root
+        mode: '0600'
+    - name: Permit noninteractive use of the fixed controller
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/devops-stack
+        content: "{{ deploy_user }} ALL=(root) NOPASSWD: /usr/local/sbin/devops-stack-ctl\n"
+        owner: root
+        group: root
+        mode: '0440'
+        validate: /usr/sbin/visudo -cf %s
+    - name: Create the deployment account SSH directory
+      ansible.builtin.file:
+        path: "{{ ansible_facts['getent_passwd'][deploy_user][4] }}/.ssh"
+        state: directory
+        owner: "{{ deploy_user }}"
+        group: "{{ ansible_facts['getent_passwd'][deploy_user][2] }}"
+        mode: '0700'
+    - name: Authorize the CI public key
+      ansible.builtin.lineinfile:
+        path: "{{ ansible_facts['getent_passwd'][deploy_user][4] }}/.ssh/authorized_keys"
+        line: "restrict {{ deploy_public_key }}"
+        create: true
+        owner: "{{ deploy_user }}"
+        group: "{{ ansible_facts['getent_passwd'][deploy_user][2] }}"
+        mode: '0600'
+  handlers:
+    - name: Restart Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        state: restarted

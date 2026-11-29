@@ -3,8 +3,11 @@
 - **Практика 1:** `nginx.yml` — установка Nginx через Ansible/Semaphore.
 - **Практика 2:** приложение заметок, multi-stage образы, Compose и TLS.
 - **Практика 3, раздел 2.1:** [подготовка GitLab CE + Runner](playbooks/README.md), playbook `playbooks/gitlab-vm.yml`.
+- **Остальная практика 3:** [CI/CD, canary, blue/green и откаты](docs/practice-3.md), `.gitlab-ci.yml` и `playbooks/deploy-vm.yml`.
 
-Код практики 2 подготовлен для GitHub. Автоматический деплой не настроен.
+Подготовлен GitLab CI: проверки и сборки запускаются автоматически,
+развёртывание запускается вручную. Живой запуск на VM отложен; сначала
+настройте переменные и SSH по инструкции практики 3.
 Разбор требований и исправлений примеров: [docs/practice-2.md](docs/practice-2.md).
 Фактические результаты проверки: [docs/validation.md](docs/validation.md).
 
@@ -20,13 +23,17 @@ nginx/                    # TLS gateway, конфиг, генератор сер
 scripts/                  # подготовка локальных секретов и smoke-проверка
 diagnostics/              # намеренные поломки для самопроверки
 docs/practice-2.md         # соответствие заданию и исправления PDF
+.gitlab-ci.yml            # verify → build → ручной deploy → smoke
+ci/                       # сборка, JUnit, SSH и проверки релиза
+deploy/                   # stable, canary, blue/green и серверный controller
+docs/practice-3.md         # настройка и объяснение CI/CD по шагам
 ```
 
 ## Требования
 
 Docker Engine/Desktop с Linux containers, Docker Compose v2 и BuildKit.
 Для подготовки учебного сертификата нужен OpenSSL. Для локальных проверок:
-Go 1.22+, Node.js 22.12+ и npm. В Docker сборка использует Go 1.27 и Node 22.
+Go 1.22+, Node.js 22.13+ (ветка 22) или 24+ и npm. В Docker сборка использует Go 1.27 и Node 22.
 
 ## Локальные проверки без развёртывания
 

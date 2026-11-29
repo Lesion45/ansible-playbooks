@@ -1,5 +1,7 @@
 import './style.css';
 
+document.querySelector('#release').textContent = `Версия ${import.meta.env.VITE_APP_VERSION || 'local'}`;
+
 const form = document.querySelector('#note-form');
 const button = document.querySelector('#save-button');
 const formMessage = document.querySelector('#form-message');

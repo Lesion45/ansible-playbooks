@@ -4,7 +4,8 @@ WORKDIR /src
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 COPY . .
-RUN npm run build
+ARG APP_VERSION=local
+RUN VITE_APP_VERSION="$APP_VERSION" npm run build
 
 FROM nginx:1.28-alpine AS runtime
 COPY nginx.conf /etc/nginx/nginx.conf

@@ -1,0 +1,33 @@
+---
+- name: Allow three concurrent jobs on the existing registered runner
+  hosts: gitlab_server
+  become: true
+  vars:
+    runner_concurrent: 3
+  tasks:
+    - name: Validate the concurrency limit
+      ansible.builtin.assert:
+        that:
+          - runner_concurrent | int >= 3
+          - runner_concurrent | int <= 8
+    - name: Require a previously registered runner
+      ansible.builtin.stat:
+        path: /etc/gitlab-runner/config.toml
+      register: runner_configuration
+    - name: Reject an unregistered runner
+      ansible.builtin.assert:
+        that: runner_configuration.stat.exists
+        fail_msg: Register the runner with gitlab-vm.yml first.
+    - name: Set the global runner job limit without reading its token into output
+      ansible.builtin.lineinfile:
+        path: /etc/gitlab-runner/config.toml
+        regexp: '^concurrent\s*='
+        line: "concurrent = {{ runner_concurrent | int }}"
+        insertbefore: BOF
+      no_log: true
+      notify: Restart GitLab Runner
+  handlers:
+    - name: Restart GitLab Runner
+      ansible.builtin.systemd_service:
+        name: gitlab-runner
+        state: restarted

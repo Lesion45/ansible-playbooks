@@ -15,3 +15,18 @@ playbooks/inventory.ini
 playbooks/vault.yml
 .vault-pass
 .vault-password*
+
+# Local CI/deployment outputs and SSH material
+.cache/
+.ci-out/
+go.mod.all
+npm.ls
+backend/test-output.txt
+backend/junit.xml
+gitlab_ed25519*
+deploy/inventory.ini
+deploy/deploy-key*
+playbooks/deploy-inventory.ini
+playbooks/deploy-vars.yml
+__pycache__/
+*.pyc

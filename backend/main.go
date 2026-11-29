@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+var version = "local"
+
 func main() {
 	// An explicit CLI-only exercise; never exposed as an HTTP endpoint.
 	if len(os.Args) == 2 && os.Args[1] == "memory-probe" {
