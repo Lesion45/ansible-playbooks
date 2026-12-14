@@ -1,0 +1,17 @@
+# Managed by Ansible. App mode: {{ app_mode }}
+server {
+    listen 8080;
+    return 301 https://$host:${HTTPS_PORT}$request_uri;
+}
+server {
+    listen 8443 ssl;
+    ssl_certificate /etc/nginx/ssl/server.crt;
+    ssl_certificate_key /etc/nginx/ssl/server.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header X-Practice-Mode "{{ app_mode }}" always;
+    location = /healthz { default_type text/plain; return 200 "ok\n"; }
+    location = /health { set $api http://backend:8000; proxy_pass $api; }
+    location = /api/health { set $api http://backend:8000/health; proxy_pass $api; }
+    location /api/ { set $api http://backend:8000; proxy_pass $api; }
+    location / { set $web http://frontend:8080; proxy_pass $web; }
+}

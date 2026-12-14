@@ -1,0 +1,43 @@
+---
+- name: Converge to a fixed state instead of appending commands
+  hosts: web
+  become: true
+  gather_facts: false
+  vars_files: [../vars/settings.yml, ../vars/vault.yml]
+  tasks:
+    - name: Ensure the directory exists
+      ansible.builtin.file:
+        path: "{{ demo_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+    - name: Ensure fixed content rather than duplicate append
+      ansible.builtin.copy:
+        dest: "{{ demo_dir }}/{{ item.name }}"
+        content: "{{ item.content }}\n"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - {name: bad.log, content: 'This file is managed by Ansible.'}
+        - {name: hosts, content: '10.99.99.99 demo.internal'}
+        - {name: restarts.log, content: 'Restart marker is managed declaratively.'}
+    - name: Keep the real secret only in Vault and a private target file
+      ansible.builtin.copy:
+        dest: "{{ demo_dir }}/.env"
+        content: "DB_PASSWORD={{ vault_db_password }}\n"
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+      diff: false
+    - name: Ensure exactly one mode setting
+      ansible.builtin.lineinfile:
+        path: "{{ demo_dir }}/app.conf"
+        regexp: '^mode='
+        line: mode=production
+        create: true
+        owner: root
+        group: root
+        mode: '0644'

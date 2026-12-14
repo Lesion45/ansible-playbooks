@@ -1,0 +1,42 @@
+---
+- name: Deliberately change only the PZ4 project for the recovery exercise
+  hosts: web
+  become: true
+  gather_facts: false
+  vars_files: [../vars/settings.yml, ../vars/vault.yml]
+  tasks:
+    - name: Validate the requested fault
+      ansible.builtin.assert:
+        that: pz4_fault in ['stop_backend', 'delete_env', 'modify_compose', 'down']
+    - name: Require this practice's ownership marker
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.pz4-owned"
+      register: pz4_owned
+    - name: Refuse to break an unowned deployment
+      ansible.builtin.assert:
+        that: pz4_owned.stat.exists
+    - name: Stop backend without deleting it
+      community.docker.docker_compose_v2:
+        project_src: "{{ app_dir }}"
+        project_name: "{{ project_name }}"
+        services: [backend]
+        dependencies: false
+        state: stopped
+      when: pz4_fault == 'stop_backend'
+    - name: Delete env to demonstrate recovery from Vault
+      ansible.builtin.file:
+        path: "{{ app_dir }}/.env"
+        state: absent
+      when: pz4_fault == 'delete_env'
+    - name: Simulate an unmanaged comment in Compose
+      ansible.builtin.lineinfile:
+        path: "{{ app_dir }}/docker-compose.yml"
+        line: '# manual hack for practice 4'
+      when: pz4_fault == 'modify_compose'
+    - name: Remove this project's containers while keeping all volumes
+      community.docker.docker_compose_v2:
+        project_src: "{{ app_dir }}"
+        project_name: "{{ project_name }}"
+        state: absent
+        remove_volumes: false
+      when: pz4_fault == 'down'

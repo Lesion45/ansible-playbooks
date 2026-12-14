@@ -1,0 +1,44 @@
+---
+- name: Transfer the fixed local image bundle without a registry
+  hosts: web
+  become: true
+  gather_facts: false
+  vars_files: [../vars/settings.yml, ../vars/vault.yml, ../vars/images.yml]
+  tasks:
+    - name: Create private archive directory
+      ansible.builtin.file:
+        path: /var/tmp/pz4-images
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+    - name: Copy Docker save archive if its checksum differs
+      ansible.builtin.copy:
+        src: ../artifacts/images.tar
+        dest: /var/tmp/pz4-images/images.tar
+        owner: root
+        group: root
+        mode: '0600'
+      register: pz4_archive
+    - name: Inspect existing image IDs without modifying Docker
+      ansible.builtin.command:
+        argv: [docker, image, inspect, --format, '{{ "{{.Id}}" }}', '{{ item.tag }}']
+      loop: "{{ pz4_image_manifest }}"
+      register: pz4_existing_images
+      changed_when: false
+      failed_when: false
+      check_mode: false
+    - name: Determine whether an image is missing or different
+      ansible.builtin.set_fact:
+        pz4_load_required: "{{ pz4_load_required | default(false) or item.rc != 0 or item.stdout | trim != item.item.id }}"
+      loop: "{{ pz4_existing_images.results }}"
+    - name: Load only when the archive or actual image IDs require it
+      ansible.builtin.command:
+        argv: [docker, load, --input, /var/tmp/pz4-images/images.tar]
+      when: pz4_archive.changed or pz4_load_required | bool
+      changed_when: true
+    - name: Report transferred versions
+      ansible.builtin.set_stats:
+        data:
+          pz4_images: "{{ pz4_image_manifest }}"
+        aggregate: false

@@ -1,0 +1,240 @@
+---
+- name: Deploy and repair the practice 2 service idempotently
+  hosts: web
+  become: true
+  vars_files: [../vars/settings.yml, ../vars/vault.yml]
+  pre_tasks:
+    - name: Validate stable public settings
+      ansible.builtin.assert:
+        that:
+          - image_tag in ['v1', 'v2']
+          - app_dir is match('^/opt/[a-zA-Z0-9_/-]+$')
+          - "'..' not in app_dir"
+          - project_name is match('^pz4-[a-z0-9-]+$')
+          - app_mode in ['production', 'maintenance']
+          - app_https_port | int > 1024
+          - app_https_port | int < 65536
+          - app_http_port | int > 1024
+          - app_http_port | int < 65536
+          - app_http_port | int != app_https_port | int
+    - name: Validate the generated secret without printing it
+      ansible.builtin.assert:
+        that: vault_db_password is match('^[a-f0-9]{48}$')
+      no_log: true
+    - name: Inspect application directory
+      ansible.builtin.stat:
+        path: "{{ app_dir }}"
+      register: pz4_directory
+    - name: Inspect ownership marker
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.pz4-owned"
+      register: pz4_marker
+    - name: Refuse to overwrite another application's directory
+      ansible.builtin.assert:
+        that: not pz4_directory.stat.exists or pz4_marker.stat.exists
+        fail_msg: This directory already exists without the PZ4 marker. Choose an empty app_dir; existing applications are not overwritten.
+  tasks:
+    - name: Ensure the certificate tool is installed
+      ansible.builtin.apt:
+        name: openssl
+        state: present
+      tags: [pz4_host_setup]
+    - name: Ensure Docker is enabled and started
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+      tags: [pz4_host_setup]
+    - name: Create the application directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0750'
+    - name: Mark this directory as managed by practice 4
+      ansible.builtin.copy:
+        dest: "{{ app_dir }}/.pz4-owned"
+        content: "Managed by the practice 4 Ansible playbooks.\n"
+        owner: root
+        group: root
+        mode: '0600'
+    - name: Inspect existing database password fingerprint
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.db-password.sha256"
+      register: pz4_password_fingerprint
+    - name: Read existing password fingerprint
+      ansible.builtin.slurp:
+        src: "{{ app_dir }}/.db-password.sha256"
+      register: pz4_previous_password
+      when: pz4_password_fingerprint.stat.exists
+      no_log: true
+    - name: Refuse to change the password of an existing volume implicitly
+      ansible.builtin.assert:
+        that: pz4_previous_password.content | b64decode | trim == vault_db_password | hash('sha256')
+        fail_msg: Keep the original Vault password for the existing database volume.
+      when: pz4_password_fingerprint.stat.exists
+      no_log: true
+    - name: Store the password fingerprint without its plaintext
+      ansible.builtin.copy:
+        dest: "{{ app_dir }}/.db-password.sha256"
+        content: "{{ vault_db_password | hash('sha256') }}\n"
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+      diff: false
+    - name: Render Compose configuration
+      ansible.builtin.template:
+        src: ../templates/docker-compose.yml.j2
+        dest: "{{ app_dir }}/docker-compose.yml"
+        owner: root
+        group: root
+        mode: '0640'
+    - name: Render the secret env with root-only permissions
+      ansible.builtin.template:
+        src: ../templates/.env.j2
+        dest: "{{ app_dir }}/.env"
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+      diff: false
+    - name: Create runtime TLS directory accessible to nginx image UID 101
+      ansible.builtin.file:
+        path: "{{ app_dir }}/tls"
+        state: directory
+        owner: root
+        group: '101'
+        mode: '0750'
+    - name: Inspect both certificate components
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/tls/{{ item }}"
+      loop: [server.key, server.crt]
+      register: pz4_tls
+    - name: Remove an orphaned certificate only when its private key is missing
+      ansible.builtin.file:
+        path: "{{ app_dir }}/tls/server.crt"
+        state: absent
+      when: not pz4_tls.results[0].stat.exists and pz4_tls.results[1].stat.exists
+    - name: Generate the certificate only if absent
+      ansible.builtin.command:
+        argv:
+          - openssl
+          - req
+          - -x509
+          - -nodes
+          - -newkey
+          - rsa:2048
+          - -days
+          - '365'
+          - -keyout
+          - "{{ app_dir }}/tls/server.key"
+          - -out
+          - "{{ app_dir }}/tls/server.crt"
+          - -subj
+          - /CN=devops-stack.local
+          - -addext
+          - "subjectAltName=DNS:localhost,DNS:devops-stack.local,IP:127.0.0.1,IP:{{ ansible_host }}"
+        creates: "{{ app_dir }}/tls/server.crt"
+      notify: Restart gateway after a real configuration change
+    - name: Keep the TLS private key readable only by its nginx owner
+      ansible.builtin.file:
+        path: "{{ app_dir }}/tls/{{ item.name }}"
+        owner: '101'
+        group: '101'
+        mode: "{{ item.mode }}"
+      loop:
+        - {name: server.key, mode: '0600'}
+        - {name: server.crt, mode: '0644'}
+      when: not ansible_check_mode or pz4_tls.results[0].stat.exists and pz4_tls.results[1].stat.exists
+    - name: Create a dedicated directory for atomically updated gateway templates
+      ansible.builtin.file:
+        path: "{{ app_dir }}/gateway"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+    - name: Render gateway config with the health alias required by the assignment
+      ansible.builtin.template:
+        src: ../templates/gateway.conf.j2
+        dest: "{{ app_dir }}/gateway/notes.conf.template"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Restart gateway after a real configuration change
+    - name: Verify that all required image tags exist locally
+      ansible.builtin.command:
+        argv: [docker, image, inspect, --format, '{{ "{{.Id}}" }}', '{{ item }}']
+      loop:
+        - "{{ image_prefix | default('notes') }}-api:{{ image_tag }}"
+        - "{{ image_prefix | default('notes') }}-web:{{ image_tag }}"
+        - "{{ image_prefix | default('notes') }}-nginx:{{ image_tag }}"
+        - postgres:16
+      changed_when: false
+      check_mode: false
+    - name: Ensure the Compose project is running and healthy
+      community.docker.docker_compose_v2:
+        project_src: "{{ app_dir }}"
+        project_name: "{{ project_name }}"
+        state: present
+        pull: never
+        build: never
+        recreate: auto
+        wait: true
+        wait_timeout: 180
+        remove_orphans: true
+      register: pz4_compose
+      when: not ansible_check_mode
+    - name: Apply notified changes before health verification
+      ansible.builtin.meta: flush_handlers
+    - name: Wait for the API and database through the TLS gateway
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:{{ app_https_port }}/api/health"
+        validate_certs: false
+        use_proxy: false
+        status_code: 200
+        return_content: true
+      register: pz4_health
+      until: pz4_health.status | default(0) == 200 and pz4_health.json.db | default(false) | bool
+      retries: 30
+      delay: 2
+      when: not ansible_check_mode
+    - name: Verify frontend HTML
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:{{ app_https_port }}/"
+        validate_certs: false
+        use_proxy: false
+        return_content: true
+        status_code: 200
+      register: pz4_frontend
+      failed_when: pz4_frontend.status != 200 or 'id="app"' not in pz4_frontend.content
+      when: not ansible_check_mode
+    - name: Verify the actual frontend release from the served image
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:{{ app_https_port }}/version.txt"
+        validate_certs: false
+        use_proxy: false
+        return_content: true
+        status_code: 200
+      register: pz4_version
+      failed_when: pz4_version.status != 200 or pz4_version.content | trim != image_tag
+      when: not ansible_check_mode
+    - name: Report the application address
+      ansible.builtin.set_stats:
+        data:
+          pz4_url: "https://{{ ansible_host }}:{{ app_https_port }}"
+        aggregate: false
+  handlers:
+    - name: Restart gateway after a real configuration change
+      community.docker.docker_compose_v2:
+        project_src: "{{ app_dir }}"
+        project_name: "{{ project_name }}"
+        services: [nginx]
+        dependencies: false
+        state: restarted
+        pull: never
+        build: never
+        wait: true
+        wait_timeout: 90
+      when: not ansible_check_mode

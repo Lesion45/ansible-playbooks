@@ -1,0 +1,9 @@
+---
+# A separate directory/project protects the existing practice 3 files and DB.
+app_dir: /opt/devops-stack-pz4
+project_name: pz4-devops-stack
+app_https_port: 8443
+app_http_port: 18084
+demo_dir: /tmp/idempotency-demo
+image_tag: v1
+app_mode: production

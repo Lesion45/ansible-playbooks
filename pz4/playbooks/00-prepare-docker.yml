@@ -1,0 +1,42 @@
+---
+- name: Install Docker only if missing on the application VM
+  hosts: web
+  become: true
+  vars_files: [../vars/vault.yml]
+  tasks:
+    - name: Require Debian 12 or 13 or Ubuntu 22.04 on amd64
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.architecture == 'x86_64'
+          - >-
+            (ansible_facts.distribution == 'Debian' and ansible_facts.distribution_major_version in ['12', '13'])
+            or (ansible_facts.distribution == 'Ubuntu' and ansible_facts.distribution_version == '22.04')
+    - name: Install native prerequisites
+      ansible.builtin.apt:
+        name: [ca-certificates, python3, openssl]
+        state: present
+        update_cache: true
+    - name: Create keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+    - name: Fetch official native Docker signing key
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/{{ ansible_facts.distribution | lower }}/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        mode: '0644'
+    - name: Add repository for the actual OS
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/{{ ansible_facts.distribution | lower }} {{ ansible_facts.distribution_release }} stable"
+        filename: docker
+    - name: Install Docker Engine and Compose plugin
+      ansible.builtin.apt:
+        name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+        state: present
+        update_cache: true
+    - name: Enable Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started

@@ -1,0 +1,17 @@
+---
+- name: Deliberately non-idempotent example
+  hosts: web
+  become: true
+  gather_facts: false
+  vars_files: [../vars/settings.yml, ../vars/vault.yml]
+  tasks:
+    - name: Create a directory with shell rather than file
+      ansible.builtin.shell: "mkdir -p {{ demo_dir | quote }}"
+    - name: Append the current time on every run
+      ansible.builtin.shell: "date >> {{ (demo_dir ~ '/bad.log') | quote }}"
+    - name: Append a duplicate hosts entry
+      ansible.builtin.shell: "echo '10.99.99.99 demo.internal' >> {{ (demo_dir ~ '/hosts') | quote }}"
+    - name: Write a deliberately fictitious password example with shell
+      ansible.builtin.shell: "echo 'DB_PASSWORD=DEMO_ONLY_NOT_A_REAL_SECRET' > {{ (demo_dir ~ '/.env') | quote }}"
+    - name: Append another restart marker
+      ansible.builtin.shell: "date >> {{ (demo_dir ~ '/restarts.log') | quote }}"

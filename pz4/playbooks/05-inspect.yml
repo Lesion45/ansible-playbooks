@@ -1,0 +1,44 @@
+---
+- name: Collect public evidence without printing secrets
+  hosts: web
+  become: true
+  gather_facts: false
+  vars_files: [../vars/settings.yml, ../vars/vault.yml]
+  tasks:
+    - name: Read the three demo text files
+      ansible.builtin.command:
+        argv: [cat, '{{ demo_dir }}/{{ item }}']
+      loop: [bad.log, hosts, restarts.log]
+      register: pz4_demo_text
+      changed_when: false
+    - name: Show actual demo contents
+      ansible.builtin.debug:
+        msg: "{{ item.item }}: {{ item.stdout_lines }}"
+      loop: "{{ pz4_demo_text.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+    - name: Inspect application env permissions without reading its contents
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.env"
+      register: pz4_env_permissions
+    - name: Require root-only env when the deployment exists
+      ansible.builtin.assert:
+        that:
+          - pz4_env_permissions.stat.mode == '0600'
+          - pz4_env_permissions.stat.pw_name == 'root'
+          - pz4_env_permissions.stat.gr_name == 'root'
+      when: pz4_env_permissions.stat.exists
+    - name: Show env metadata only
+      ansible.builtin.debug:
+        msg: "{{ app_dir }}/.env: root:root {{ pz4_env_permissions.stat.mode }}"
+      when: pz4_env_permissions.stat.exists
+    - name: Show actual Compose services
+      ansible.builtin.command:
+        argv: [docker, compose, --project-directory, '{{ app_dir }}', -p, '{{ project_name }}', ps, -a]
+      register: pz4_ps
+      changed_when: false
+      when: pz4_env_permissions.stat.exists
+    - name: Print service state
+      ansible.builtin.debug:
+        var: pz4_ps.stdout_lines
+      when: pz4_env_permissions.stat.exists

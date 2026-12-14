@@ -30,3 +30,16 @@ playbooks/deploy-inventory.ini
 playbooks/deploy-vars.yml
 __pycache__/
 *.pyc
+
+# Practice 4: private runtime data must stay outside the repository
+pz4/inventory.ini
+pz4/.vault_pass.txt
+pz4/vars/vault.yml
+pz4/vars/settings.yml
+pz4/vars/images.yml
+pz4/.venv/
+pz4/.ssh/
+pz4/collections/
+pz4/artifacts/
+pz4/build/
+!pz4/templates/.env.j2

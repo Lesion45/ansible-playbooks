@@ -1,0 +1,29 @@
+---
+- name: Pause only the port owners explicitly selected by the operator
+  hosts: web
+  become: true
+  gather_facts: false
+  vars_files: [../vars/settings.yml, ../vars/vault.yml]
+  tasks:
+    - name: Require a nonempty explicit selection
+      ansible.builtin.assert:
+        that:
+          - pz4_pause_containers | default([]) | length > 0
+    - name: Recheck each selected container before stopping it
+      ansible.builtin.command:
+        argv: [docker, inspect, --format, '{{ "{{json .NetworkSettings.Ports}}" }}', '{{ item.id }}']
+      loop: "{{ pz4_pause_containers }}"
+      register: pz4_port_checks
+      changed_when: false
+    - name: Refuse to stop a container that no longer owns the requested port
+      ansible.builtin.assert:
+        that:
+          - >-
+            (item.stdout | from_json | dict2items | map(attribute='value') | reject('none')
+             | flatten | selectattr('HostPort', 'equalto', app_https_port | string) | list | length) > 0
+      loop: "{{ pz4_port_checks.results }}"
+    - name: Stop selected gateways without deleting containers or volumes
+      ansible.builtin.command:
+        argv: [docker, stop, '{{ item.id }}']
+      loop: "{{ pz4_pause_containers }}"
+      changed_when: true

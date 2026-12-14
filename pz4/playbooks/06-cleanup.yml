@@ -1,0 +1,33 @@
+---
+- name: Stop the PZ4 stack and resume only previously paused gateways
+  hosts: web
+  become: true
+  gather_facts: false
+  vars_files: [../vars/settings.yml, ../vars/vault.yml]
+  tasks:
+    - name: Inspect this practice's marker
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.pz4-owned"
+      register: pz4_marker
+    - name: Restore env from Vault if a demonstration removed it
+      ansible.builtin.template:
+        src: ../templates/.env.j2
+        dest: "{{ app_dir }}/.env"
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+      diff: false
+      when: pz4_marker.stat.exists
+    - name: Stop only the marked PZ4 project while retaining volumes
+      community.docker.docker_compose_v2:
+        project_src: "{{ app_dir }}"
+        project_name: "{{ project_name }}"
+        state: absent
+        remove_volumes: false
+      when: pz4_marker.stat.exists
+    - name: Resume the exact containers previously paused by the operator
+      ansible.builtin.command:
+        argv: [docker, start, '{{ item.id }}']
+      loop: "{{ pz4_pause_containers | default([]) }}"
+      changed_when: true

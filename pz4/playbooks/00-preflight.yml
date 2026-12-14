@@ -1,0 +1,35 @@
+---
+- name: Check Docker and find containers publishing the requested HTTPS port
+  hosts: web
+  become: true
+  gather_facts: false
+  vars_files: [../vars/settings.yml, ../vars/vault.yml]
+  tasks:
+    - name: Check Docker
+      ansible.builtin.command: docker info --format=json
+      changed_when: false
+      no_log: true
+    - name: Check Compose plugin
+      ansible.builtin.command: docker compose version --short
+      changed_when: false
+    - name: List running containers
+      ansible.builtin.command: docker ps --format=json
+      register: pz4_containers
+      changed_when: false
+      no_log: true
+    - name: Initialize port owner list
+      ansible.builtin.set_fact:
+        pz4_busy_containers: []
+    - name: Record other containers publishing our requested port
+      ansible.builtin.set_fact:
+        pz4_busy_containers: "{{ pz4_busy_containers + [{'id': item.ID, 'name': item.Names, 'ports': item.Ports}] }}"
+      loop: "{{ pz4_containers.stdout_lines | map('from_json') | list }}"
+      when:
+        - "(':' ~ (app_https_port | string) ~ '->') in item.Ports"
+        - "('com.docker.compose.project=' ~ project_name ~ ',') not in (item.Labels ~ ',')"
+      no_log: true
+    - name: Report port owners
+      ansible.builtin.set_stats:
+        data:
+          pz4_busy_containers: "{{ pz4_busy_containers }}"
+        aggregate: false

@@ -1,0 +1,73 @@
+# Managed by Ansible. Do not edit manually.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: notes
+      POSTGRES_DB: notes
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Missing DB_PASSWORD}
+    volumes: [db_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U notes -d notes]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  backend:
+    image: {{ image_prefix | default('notes') }}-api:{{ image_tag }}
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: notes
+      DB_NAME: notes
+      DB_PASSWORD: ${DB_PASSWORD:?Missing DB_PASSWORD}
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, /app/healthcheck]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    stop_grace_period: 15s
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    deploy:
+      resources:
+        limits: {memory: 256M, cpus: "1"}
+  frontend:
+    image: {{ image_prefix | default('notes') }}-web:{{ image_tag }}
+    healthcheck:
+      test: [CMD, wget, -qO-, 'http://127.0.0.1:8080/healthz']
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+  nginx:
+    image: {{ image_prefix | default('notes') }}-nginx:{{ image_tag }}
+    environment:
+      HTTPS_PORT: "{{ app_https_port }}"
+    ports:
+      - "{{ app_https_port }}:8443"
+      - "{{ app_http_port }}:8080"
+    volumes:
+      - ./gateway:/etc/nginx/templates:ro
+      - ./tls:/etc/nginx/ssl:ro
+    depends_on:
+      backend: {condition: service_healthy}
+      frontend: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, wget, --no-check-certificate, -qO-, 'https://127.0.0.1:8443/healthz']
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+volumes:
+  db_data: {}
