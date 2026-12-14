@@ -57,7 +57,36 @@ bash scripts/practice4.sh --prepare-docker
 Содержимое приватных файлов в логи не выводится. `~/pz4` с секретами не нужно
 копировать в Git или передавать вместе с файлом `.vault_pass.txt`.
 
-## Что запускатель делает сам
+## Если русский текст в терминале отображается неправильно
+
+Запускатель устанавливает UTF-8 для Python, Ansible и чтения их stdout/stderr.
+Логи/отчёт записываются в UTF-8. Быстрая проверка, без SSH/Docker и без изменения VM:
+
+```bash
+cd ~/practice4-source
+git pull --ff-only
+bash scripts/practice4.sh --check-encoding
+```
+
+Должны нормально читаться две строки: «Проверка UTF-8: Привет! ...» и
+«Дочерний процесс: проверка кириллицы.». Если они читаются, запускай обычную
+команду без `--check-encoding`; существующие Vault, образы и БД сохраняются.
+
+Терминал SSH-клиента также должен использовать UTF-8. Если подключаешься
+через старую консоль Windows, до запуска `ssh` выполни в PowerShell:
+
+```powershell
+chcp 65001
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new()
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+$OutputEncoding = [System.Text.UTF8Encoding]::new()
+```
+
+Удобнее открыть SSH в Windows Terminal. Квадраты вместо букв при корректных
+UTF-8-байтах могут означать отсутствие кириллических символов в шрифте консоли VM;
+в этом случае подключись к control node через SSH из Windows Terminal.
+
+## Порядок автоматического прогона
 
 1. Создаёт каталог `~/pz4` с inventory, ansible.cfg, плейбуками и шаблонами.
 2. Настраивает SSH, создаёт зашифрованный `vars/vault.yml`, выполняет `ansible all -m ping`.

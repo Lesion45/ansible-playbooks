@@ -17,6 +17,28 @@ TAGS = ['notes-api:v1', 'notes-web:v1', 'notes-nginx:v1',
         'notes-api:v2', 'notes-web:v2', 'notes-nginx:v2', 'postgres:16']
 
 
+def utf8_environment(environ):
+    return dict(environ, LANG='C.UTF-8', LC_ALL='C.UTF-8',
+                PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+
+
+def configure_console():
+    # Changing child env alone cannot fix Python's already selected argv/path codec.
+    if sys.getfilesystemencoding().lower().replace('-', '') != 'utf8':
+        os.execve(sys.executable, [sys.executable, '-X', 'utf8', *sys.argv], utf8_environment(os.environ))
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='backslashreplace')
+
+
+def check_encoding():
+    print('Проверка UTF-8: Привет! Русский текст должен читаться без искажений.')
+    result = subprocess.run([sys.executable, '-c', "print('Дочерний процесс: проверка кириллицы.')"],
+                            env=utf8_environment(os.environ), capture_output=True,
+                            encoding='utf-8', errors='strict', check=True)
+    print(result.stdout, end='')
+
+
 def private_write(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,7 +93,7 @@ class Runner:
         self.work.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.reports = self.work / 'reports' / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
         self.reports.mkdir(parents=True, mode=0o700)
-        self.env = dict(os.environ, ANSIBLE_CONFIG=str(self.work / 'ansible.cfg'),
+        self.env = dict(utf8_environment(os.environ), ANSIBLE_CONFIG=str(self.work / 'ansible.cfg'),
                         ANSIBLE_FORCE_COLOR='0', ANSIBLE_STDOUT_CALLBACK='default',
                         ANSIBLE_CALLBACKS_ENABLED='pz4_report', ANSIBLE_LOAD_CALLBACK_PLUGINS='1',
                         ANSIBLE_COLLECTIONS_PATH=str(self.work / 'collections'))
@@ -102,11 +124,12 @@ class Runner:
         print('$ ' + shlex.join(str(part) for part in command), flush=True)
         if capture:
             result = subprocess.run(command, cwd=self.work, env=self.env, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, text=True)
+                                    stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
         else:
             output = []
             with subprocess.Popen(command, cwd=self.work, env=self.env, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, bufsize=1) as process:
+                                  stderr=subprocess.STDOUT, text=True, encoding='utf-8',
+                                  errors='replace', bufsize=1) as process:
                 stream = open(log, 'w', encoding='utf-8') if log else None
                 try:
                     for line in process.stdout:
@@ -140,7 +163,7 @@ class Runner:
             shutil.copyfile(source / name, self.work / name)
         settings_file = self.work / 'vars/settings.yml'
         if settings_file.exists():
-            settings = json.loads(settings_file.read_text())
+            settings = json.loads(settings_file.read_text(encoding='utf-8'))
         else:
             settings = {'app_dir': '/opt/devops-stack-pz4', 'project_name': 'pz4-devops-stack',
                         'app_https_port': 8443, 'app_http_port': 18084, 'demo_dir': '/tmp/idempotency-demo',
@@ -173,7 +196,7 @@ class Runner:
             self.playbook, self.galaxy, self.vault = [str(venv / 'bin' / name)
                                                    for name in ('ansible-playbook', 'ansible-galaxy', 'ansible-vault')]
         manifest = self.work / 'collections/ansible_collections/community/docker/MANIFEST.json'
-        if not manifest.exists() or json.loads(manifest.read_text())['collection_info']['version'] != '5.4.1':
+        if not manifest.exists() or json.loads(manifest.read_text(encoding='utf-8'))['collection_info']['version'] != '5.4.1':
             self.run([self.galaxy, 'collection', 'install', '-r', 'requirements.yml', '-p', 'collections'])
 
     def access(self):
@@ -206,7 +229,7 @@ class Runner:
         if vault_file.exists():
             if not password_file.exists():
                 raise RuntimeError('Vault существует, но пароль Vault потерян. Не создаём другой пароль для существующей БД.')
-            if not vault_file.read_text().startswith('$ANSIBLE_VAULT;'):
+            if not vault_file.read_text(encoding='utf-8').startswith('$ANSIBLE_VAULT;'):
                 raise RuntimeError('vars/vault.yml должен быть зашифрован; открытые секреты не перезаписываются автоматически.')
             password_file.chmod(0o600)
             vault_file.chmod(0o600)
@@ -217,7 +240,8 @@ class Runner:
         data = json.dumps({'vault_db_password': secrets.token_hex(24), 'ansible_become_password': sudo_password})
         vault_file.parent.mkdir(exist_ok=True)
         result = subprocess.run([self.vault, 'encrypt', '--output', str(vault_file)], cwd=self.work,
-                                env=self.env, input=data, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                env=self.env, input=data, text=True, encoding='utf-8', errors='replace',
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode:
             raise RuntimeError('Не удалось создать Ansible Vault. Проверь ansible-vault и его настройки.')
         vault_file.chmod(0o600)
@@ -239,7 +263,7 @@ class Runner:
         self.run(command, log=prefix.with_suffix('.txt'))
         if not stats.exists():
             raise RuntimeError('Callback не сохранил recap; без него changed=0 не засчитывается.')
-        report = json.loads(stats.read_text())
+        report = json.loads(stats.read_text(encoding='utf-8'))
         count = verify_recap(report, unchanged=unchanged, changed=changed)
         self.report_rows.append((title, count, prefix.name + '.txt'))
         self.write_report()
@@ -306,7 +330,7 @@ class Runner:
         if self.args.auto or input('Временно остановить ТОЛЬКО эти контейнеры, сохранив данные? [y/N]: ').lower() != 'y':
             raise RuntimeError('Порт не освобождён. Можно повторить с --port 28443; отклонение от порта задания будет явно указано.')
         path = self.work / '.paused-containers.json'
-        previous = json.loads(path.read_text()) if path.exists() else []
+        previous = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
         selected = {item['id']: item for item in previous + busy}
         private_write(path, json.dumps(list(selected.values()), indent=2))
         self.play('00-pause-port.yml', 'Приостановка выбранных владельцев порта через Ansible',
@@ -323,7 +347,7 @@ class Runner:
         self.secrets()
         if self.args.cleanup:
             path = self.work / '.paused-containers.json'
-            paused = json.loads(path.read_text()) if path.exists() else []
+            paused = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
             self.play('06-cleanup.yml', 'Остановка ПЗ4 без удаления БД и возврат старого входа',
                       extra={'pz4_pause_containers': paused}, pause=False)
             path.unlink(missing_ok=True)
@@ -371,7 +395,9 @@ class Runner:
 
 
 def main():
+    configure_console()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check-encoding', action='store_true', help='Проверить UTF-8 без SSH, Docker и изменений на VM')
     parser.add_argument('--host', default='192.168.0.170')
     parser.add_argument('--user', default='devops')
     parser.add_argument('--workspace', default=str(Path.home() / 'pz4'))
@@ -383,6 +409,9 @@ def main():
     parser.add_argument('--rebuild', action='store_true')
     parser.add_argument('--cleanup', action='store_true')
     args = parser.parse_args()
+    if args.check_encoding:
+        check_encoding()
+        return
     if os.name != 'posix':
         parser.error('Запускай на ansible-control под Linux, не в PowerShell.')
     if not args.auto and not args.cleanup and not sys.stdin.isatty():

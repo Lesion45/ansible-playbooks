@@ -1,9 +1,15 @@
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('practice4_runner', Path(__file__).parents[1] / 'run.py')
 runner = importlib.util.module_from_spec(spec)
@@ -64,6 +70,45 @@ class EvidenceTests(unittest.TestCase):
             args = argparse.Namespace(workspace=str(repo / 'runtime'))
             with self.assertRaises(ValueError):
                 runner.Runner(repo, args)
+
+
+class EncodingTests(unittest.TestCase):
+    def test_conflicting_locale_and_python_encoding_are_overridden(self):
+        value = runner.utf8_environment({'LC_ALL': 'C', 'LANG': 'C',
+                                         'PYTHONIOENCODING': 'cp1251', 'PYTHONUTF8': '0', 'KEEP': 'yes'})
+        self.assertEqual(value['LC_ALL'], 'C.UTF-8')
+        self.assertEqual(value['LANG'], 'C.UTF-8')
+        self.assertEqual(value['PYTHONIOENCODING'], 'utf-8')
+        self.assertEqual(value['PYTHONUTF8'], '1')
+        self.assertEqual(value['KEEP'], 'yes')
+
+    def test_capture_and_stream_ignore_non_utf8_system_default(self):
+        text = 'Русский текст: проверка кодировки.\n'
+        code = 'import sys; sys.stdout.buffer.write(' + repr(text.encode('utf-8')) + ')'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            repo = root / 'repo'
+            repo.mkdir()
+            args = argparse.Namespace(workspace=str(root / 'work'), host='192.0.2.10', user='devops')
+            instance = runner.Runner(repo, args)
+            logfile = root / 'output.txt'
+            # Reproduce a CP1251 controller independently of the test host's locale.
+            with patch.object(subprocess, '_text_encoding', return_value='cp1251'), contextlib.redirect_stdout(io.StringIO()):
+                captured = instance.run([sys.executable, '-c', code], capture=True)
+                streamed = instance.run([sys.executable, '-c', code], log=logfile)
+            self.assertEqual(captured.stdout, text)
+            self.assertEqual(streamed.stdout, text)
+            self.assertEqual(logfile.read_bytes().decode('utf-8').replace('\r\n', '\n'), text)
+
+    def test_check_command_works_with_ascii_stdio_without_touching_a_vm(self):
+        env = dict(os.environ, LANG='C', LC_ALL='C', PYTHONUTF8='0',
+                   PYTHONCOERCECLOCALE='0', PYTHONIOENCODING='ascii')
+        result = subprocess.run([sys.executable, '-X', 'utf8=0', str(Path(runner.__file__)), '--check-encoding'],
+                                env=env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
+        value = result.stdout.decode('utf-8')
+        self.assertIn('Привет!', value)
+        self.assertIn('Дочерний процесс: проверка кириллицы.', value)
 
 
 if __name__ == '__main__':

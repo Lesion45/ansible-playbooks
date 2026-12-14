@@ -27,5 +27,5 @@ class CallbackModule(CallbackBase):
         if filename:
             path = Path(filename)
             value = {'hosts': {host: stats.summarize(host) for host in stats.processed}, 'data': self.data}
-            path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
+            path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
             path.chmod(0o600)
