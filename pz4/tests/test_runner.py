@@ -72,6 +72,51 @@ class EvidenceTests(unittest.TestCase):
                 runner.Runner(repo, args)
 
 
+class DiagnosticsTests(unittest.TestCase):
+    def test_extracts_unique_tasks_and_handlers_without_result_payloads(self):
+        log = '''TASK [Load Docker archive] ****************************************
+changed: [web-server-1] => {"secret": "do-not-print"}
+TASK [Read-only inspection] ***************************************
+ok: [web-server-1]
+TASK [Loop with changed items] ************************************
+changed: [web-server-1] => (item=private-value)
+changed: [web-server-1] => (item=another-private-value)
+RUNNING HANDLER [Restart nginx] ***********************************
+\x1b[0;33mchanged: [web-server-1]\x1b[0m
+PLAY RECAP ********************************************************
+web-server-1 : ok=4 changed=3 unreachable=0 failed=0
+'''
+        self.assertEqual(runner.changed_tasks_from_log(log), [
+            {'task': 'Load Docker archive', 'host': 'web-server-1'},
+            {'task': 'Loop with changed items', 'host': 'web-server-1'},
+            {'task': 'Restart nginx', 'host': 'web-server-1'}])
+
+    def test_read_only_cli_uses_latest_log_without_a_terminal_or_ssh(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            reports = root / 'reports/run-1'
+            reports.mkdir(parents=True)
+            old, latest = reports / '01-old.txt', reports / '02-load.txt'
+            old.write_text('TASK [Old task] ***\nchanged: [old-host]\n')
+            latest.write_text('TASK [Load Docker archive] ***\nchanged: [web-server-1] => secret-payload\n')
+            os.utime(old, ns=(1_000_000_000, 1_000_000_000))
+            os.utime(latest, ns=(2_000_000_000, 2_000_000_000))
+            before = {path: path.read_bytes() for path in root.rglob('*') if path.is_file()}
+            result = subprocess.run([sys.executable, str(Path(runner.__file__)), '--diagnose-last',
+                                     '--workspace', str(root)], capture_output=True, encoding='utf-8')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('CHANGED [web-server-1]: Load Docker archive', result.stdout)
+            self.assertNotIn('secret-payload', result.stdout)
+            self.assertNotIn('Old task', result.stdout)
+            self.assertEqual(before, {path: path.read_bytes() for path in root.rglob('*') if path.is_file()})
+
+    def test_failure_names_the_changed_task_and_still_rejects_nonzero(self):
+        report = {'hosts': {'web': {'changed': 1, 'failures': 0, 'unreachable': 0}},
+                  'changed_tasks': [{'host': 'web', 'task': 'Load Docker archive'}]}
+        with self.assertRaisesRegex(RuntimeError, 'Load Docker archive'):
+            runner.verify_recap(report, unchanged=True)
+
+
 class EncodingTests(unittest.TestCase):
     def test_conflicting_locale_and_python_encoding_are_overridden(self):
         value = runner.utf8_environment({'LC_ALL': 'C', 'LANG': 'C',

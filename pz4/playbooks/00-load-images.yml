@@ -4,10 +4,12 @@
   become: true
   gather_facts: false
   vars_files: [../vars/settings.yml, ../vars/vault.yml, ../vars/images.yml]
+  vars:
+    pz4_cache_dir: "{{ pz4_image_cache_dir | default('/var/tmp/pz4-images') }}"
   tasks:
     - name: Create private archive directory
       ansible.builtin.file:
-        path: /var/tmp/pz4-images
+        path: "{{ pz4_cache_dir }}"
         state: directory
         owner: root
         group: root
@@ -15,12 +17,27 @@
     - name: Copy Docker save archive if its checksum differs
       ansible.builtin.copy:
         src: ../artifacts/images.tar
-        dest: /var/tmp/pz4-images/images.tar
+        dest: "{{ pz4_cache_dir }}/images.tar"
         owner: root
         group: root
         mode: '0600'
       register: pz4_archive
-    - name: Inspect existing image IDs without modifying Docker
+    - name: Inspect the target-local import receipt
+      ansible.builtin.stat:
+        path: "{{ pz4_cache_dir }}/imported.json"
+      register: pz4_receipt_stat
+    - name: Read the existing import receipt
+      ansible.builtin.slurp:
+        src: "{{ pz4_cache_dir }}/imported.json"
+      register: pz4_receipt_raw
+      when: pz4_receipt_stat.stat.exists
+    - name: Initialize import state for this invocation
+      ansible.builtin.set_fact:
+        pz4_receipt: "{{ (pz4_receipt_raw.content | b64decode | from_json) if pz4_receipt_stat.stat.exists else {} }}"
+    - name: Require an import when the archive or its receipt changed
+      ansible.builtin.set_fact:
+        pz4_load_required: "{{ pz4_archive.changed or pz4_receipt.get('archive_checksum', '') != pz4_archive.checksum }}"
+    - name: Inspect existing target image IDs without modifying Docker
       ansible.builtin.command:
         argv: [docker, image, inspect, --format, '{{ "{{.Id}}" }}', '{{ item.tag }}']
       loop: "{{ pz4_image_manifest }}"
@@ -28,15 +45,39 @@
       changed_when: false
       failed_when: false
       check_mode: false
-    - name: Determine whether an image is missing or different
+    # Classic and containerd image stores can report different IDs for the same
+    # docker-save image. Compare with IDs recorded on this target after import.
+    - name: Require an import when a target tag is missing or has drifted
       ansible.builtin.set_fact:
-        pz4_load_required: "{{ pz4_load_required | default(false) or item.rc != 0 or item.stdout | trim != item.item.id }}"
+        pz4_load_required: "{{ pz4_load_required or item.rc != 0 or item.stdout | trim != pz4_receipt.get('images', {}).get(item.item.tag, '') }}"
       loop: "{{ pz4_existing_images.results }}"
-    - name: Load only when the archive or actual image IDs require it
-      ansible.builtin.command:
-        argv: [docker, load, --input, /var/tmp/pz4-images/images.tar]
-      when: pz4_archive.changed or pz4_load_required | bool
-      changed_when: true
+    - name: Import and record the actual target image identities
+      when: pz4_load_required | bool
+      block:
+        - name: Load only when the archive or target image state requires it
+          ansible.builtin.command:
+            argv: [docker, load, --input, '{{ pz4_cache_dir }}/images.tar']
+          changed_when: true
+        - name: Inspect target image IDs after a successful import
+          ansible.builtin.command:
+            argv: [docker, image, inspect, --format, '{{ "{{.Id}}" }}', '{{ item.tag }}']
+          loop: "{{ pz4_image_manifest }}"
+          register: pz4_imported_images
+          changed_when: false
+        - name: Initialize target identity map
+          ansible.builtin.set_fact:
+            pz4_target_ids: {}
+        - name: Collect verified target image identities
+          ansible.builtin.set_fact:
+            pz4_target_ids: "{{ pz4_target_ids | combine({item.item.tag: item.stdout | trim}) }}"
+          loop: "{{ pz4_imported_images.results }}"
+        - name: Save the archive checksum and target-local identities
+          ansible.builtin.copy:
+            dest: "{{ pz4_cache_dir }}/imported.json"
+            content: "{{ {'archive_checksum': pz4_archive.checksum, 'images': pz4_target_ids} | to_nice_json }}\n"
+            owner: root
+            group: root
+            mode: '0600'
     - name: Report transferred versions
       ansible.builtin.set_stats:
         data:

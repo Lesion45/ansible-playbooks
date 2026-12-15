@@ -48,6 +48,37 @@ def private_write(path, data):
     path.chmod(0o600)
 
 
+def changed_tasks_from_log(content):
+    """Read only task headings and changed hosts; never echo result payloads."""
+    current = None
+    found = []
+    for line in content.splitlines():
+        line = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line)
+        heading = re.match(r'^(TASK|RUNNING HANDLER) \[(.*?)\]\s*\*+\s*$', line)
+        if heading:
+            current = heading.group(2)
+        changed = re.match(r'^changed: \[([^\]]+)\]', line)
+        if current and changed:
+            item = {'task': current, 'host': changed.group(1)}
+            if item not in found:
+                found.append(item)
+    return found
+
+
+def diagnose_last(workspace):
+    reports = Path(workspace).expanduser() / 'reports'
+    logs = list(reports.glob('*/*.txt'))
+    if not logs:
+        raise RuntimeError(f'Нет логов в {reports}. Укажи каталог запуска через --workspace.')
+    latest = max(logs, key=lambda path: path.stat().st_mtime_ns)
+    tasks = changed_tasks_from_log(latest.read_text(encoding='utf-8', errors='replace'))
+    print(f'Last log: {latest}')
+    if not tasks:
+        print('No changed tasks found in this log.')
+    for item in tasks:
+        print(f'CHANGED [{item["host"]}]: {item["task"]}')
+
+
 def verify_recap(report, *, unchanged=False, changed=False):
     hosts = report.get('hosts', {})
     required = {'changed', 'failures', 'unreachable'}
@@ -59,7 +90,10 @@ def verify_recap(report, *, unchanged=False, changed=False):
         raise RuntimeError('Ansible recap отсутствует или содержит ошибки/недоступные хосты.')
     count = sum(item.get('changed', 0) for item in hosts.values())
     if unchanged and count != 0:
-        raise RuntimeError(f'Повторный запуск не идемпотентен: changed={count}. Смотри лог; результат не засчитан.')
+        details = '; '.join(f'{item["host"]}: {item["task"]}' for item in report.get('changed_tasks', []))
+        raise RuntimeError(f'Повторный запуск не идемпотентен: changed={count}. '
+                           + (f'Задачи: {details}. ' if details else '')
+                           + 'Результат не засчитан. Диагностика: --diagnose-last.')
     if changed and count == 0:
         raise RuntimeError('Ожидалось реальное изменение, но Ansible сообщил changed=0.')
     return count
@@ -264,6 +298,9 @@ class Runner:
         if not stats.exists():
             raise RuntimeError('Callback не сохранил recap; без него changed=0 не засчитывается.')
         report = json.loads(stats.read_text(encoding='utf-8'))
+        # Also works with an older installed callback that saved counters only.
+        if not report.get('changed_tasks'):
+            report['changed_tasks'] = changed_tasks_from_log(prefix.with_suffix('.txt').read_text(encoding='utf-8'))
         count = verify_recap(report, unchanged=unchanged, changed=changed)
         self.report_rows.append((title, count, prefix.name + '.txt'))
         self.write_report()
@@ -398,6 +435,7 @@ def main():
     configure_console()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check-encoding', action='store_true', help='Проверить UTF-8 без SSH, Docker и изменений на VM')
+    parser.add_argument('--diagnose-last', action='store_true', help='Показать changed-задачи последнего лога без запуска плейбуков')
     parser.add_argument('--host', default='192.168.0.170')
     parser.add_argument('--user', default='devops')
     parser.add_argument('--workspace', default=str(Path.home() / 'pz4'))
@@ -411,6 +449,12 @@ def main():
     args = parser.parse_args()
     if args.check_encoding:
         check_encoding()
+        return
+    if args.diagnose_last:
+        try:
+            diagnose_last(args.workspace)
+        except Exception as error:
+            parser.exit(1, f'{error}\n')
         return
     if os.name != 'posix':
         parser.error('Запускай на ansible-control под Linux, не в PowerShell.')
